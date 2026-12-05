@@ -2,8 +2,12 @@
 //
 // System Settings shows classic preference panes (from a separate loader
 // process) at the size the pane's view has when the pane loads, and scrolls
-// that as a whole. So the view gets the classic pane width and the full
-// height of the page up front; the page itself (PaneView) never scrolls.
+// that as a whole. So the view gets the available width and the full height
+// of the page up front; the page itself (PaneView) never scrolls.
+//
+// 1.0.3 measured the height with NSHostingView.fittingSize before the view
+// was on screen, which returned too little (the 400 pt minimum was used, so
+// the page showed in a short window). 1.0.4 asks SwiftUI directly.
 
 import Cocoa
 import PreferencePanes
@@ -22,18 +26,19 @@ final class HuaweiSMCPane: NSPreferencePane {
         model.refresh(details: true)             // real values before the first layout
         let host = NSHostingView(rootView: PaneView(model: model))
         host.sizingOptions = []
-        host.frame = NSRect(origin: .zero, size: pageSize(host))
+        host.frame = NSRect(origin: .zero, size: pageSize())
         self.host = host
         mainView = host
         log.notice("HuaweiSMCPane loaded, size \(NSStringFromSize(host.frame.size), privacy: .public)")
         return host
     }
 
-    /// The page's full size at the classic pane width.
-    private func pageSize(_ host: NSHostingView<PaneView>) -> NSSize {
-        host.layoutSubtreeIfNeeded()
-        let fit = host.fittingSize
-        return NSSize(width: SettingsMetrics.paneWidth, height: max(400, ceil(fit.height)))
+    /// The page's full size at the pane width, measured by SwiftUI itself
+    /// (works before the view is on screen, unlike fittingSize).
+    private func pageSize() -> NSSize {
+        let measure = NSHostingController(rootView: PaneView(model: model))
+        let fit = measure.sizeThatFits(in: NSSize(width: SettingsMetrics.paneWidth, height: 100_000))
+        return NSSize(width: SettingsMetrics.paneWidth, height: max(300, ceil(fit.height)))
     }
 
     override func willSelect() { model.start() }
@@ -43,7 +48,7 @@ final class HuaweiSMCPane: NSPreferencePane {
         // may or may not follow later changes; every row is always present,
         // so the height normally stays the same).
         guard let host else { return }
-        let size = pageSize(host)
+        let size = pageSize()
         if host.frame.size != size { host.setFrameSize(size) }
         var chain: [String] = []
         var v = host.superview

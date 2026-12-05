@@ -11,7 +11,7 @@ import SwiftUI
 import AppKit
 
 enum SettingsMetrics {
-    static let paneWidth: CGFloat = 668       // classic preference pane width
+    static let paneWidth: CGFloat = 660       // what System Settings shows of a pane (668 overflowed slightly)
     static let pageInset: CGFloat = 20
     static let groupSpacing: CGFloat = 22
     static let rowInsetH: CGFloat = 10
