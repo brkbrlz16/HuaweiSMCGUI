@@ -14,7 +14,7 @@ jobs:
       - name: Icon
         run: |
           mkdir -p build
-          swift Tools/make-icon.swift build/HuaweiSMC.iconset
+          swift Tools/make-icon.swift build/HuaweiSMC.iconset build/Assets.xcassets
           iconutil -c icns build/HuaweiSMC.iconset -o build/HuaweiSMC.icns
 
       - name: Helper app
@@ -34,7 +34,12 @@ jobs:
           PANE=build/root/Library/PreferencePanes/HuaweiSMC.prefPane
           mkdir -p $PANE/Contents/MacOS $PANE/Contents/Resources
           cp Pane/Info.plist $PANE/Contents/Info.plist
-          cp build/HuaweiSMC.icns $PANE/Contents/Resources/SidebarIcon.icns
+          cp build/HuaweiSMC.icns $PANE/Contents/Resources/PaneIcon.icns
+          # Sidebar icon with light and dark versions (asset catalog -> Assets.car)
+          xcrun actool build/Assets.xcassets --compile $PANE/Contents/Resources \
+            --platform macosx --minimum-deployment-target 13.0 \
+            --output-partial-info-plist build/assets-info.plist
+          ls -la $PANE/Contents/Resources
           swiftc -O -swift-version 5 -target x86_64-apple-macos13 -emit-library \
             -module-name HuaweiSMCPane \
             -Xlinker -install_name -Xlinker @rpath/HuaweiSMCPane \
