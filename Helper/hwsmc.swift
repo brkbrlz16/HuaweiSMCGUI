@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.12"
+let HELPER_VERSION = "1.0.13"
 
 // MARK: - Event codes (must match the kext)
 
@@ -562,12 +562,7 @@ func handleEvent(_ code: UInt32) {
     case EV_REQ_UNINSTALL:
         runUninstaller()
     case 0xC010...0xC012:
-        let level = Int(code - 0xC010)
-        hlog("keyboard backlight \(["off", "low", "high"][level])")
-        if defaults.object(forKey: "kbdHUD") as? Bool ?? true,
-           Date().timeIntervalSince(lastWake) > 5 {            // the EC may restore it after sleep
-            KeyboardHUD.shared.show(level: level)
-        }
+        keyboardLevelChanged(Int(code - 0xC010))
     default: break
     }
 }
@@ -595,6 +590,7 @@ func attachToKext() -> Bool {
     hlog(String(format: "listening to HuaweiSMC events (message type 0x%08x)", eventMessageType))
     setProp("HWSMC-HelperPID", Int(getpid()))
     restoreChargeLimit()
+    kbdLastLevel = kextInt("kbd-backlight-level") ?? -1
     return true
 }
 
@@ -661,71 +657,147 @@ func watchChargeHold() {
 
 /// F3 changes the backlight inside the EC; macOS never hears about it, so its
 /// own brightness indicator can't appear. This draws one in the same place
-/// and style (top right, Liquid Glass on macOS 26), with AppKit only.
+/// and style as macOS 26's (measured from its volume indicator), AppKit only.
 var lastWake = Date.distantPast
+var kbdLastLevel = -1
+var kbdTimedOut = false
+var kbdLevelBeforeTimeout = -1
+
+/// The EC also sets the level to 0 when the inactivity timeout turns the light
+/// off, and back when you type. Neither is an F3 press, so no indicator then.
+func keyboardLevelChanged(_ level: Int) {
+    let before = kbdLastLevel
+    kbdLastLevel = level
+    _ = setProp("HWSMC-Refresh", 1)                 // current timeout, also with Diagnostics off
+    let timeout = kextInt("kbd-backlight-timeout") ?? 0
+    let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    if level == 0, timeout > 0, idle >= Double(timeout) - 2 {
+        kbdTimedOut = true
+        kbdLevelBeforeTimeout = before
+        hlog("keyboard backlight off (inactivity timeout, idle \(Int(idle)) s)")
+        return
+    }
+    if kbdTimedOut {
+        kbdTimedOut = false
+        if level == kbdLevelBeforeTimeout || kbdLevelBeforeTimeout < 0 {
+            hlog("keyboard backlight back on (activity)")
+            return
+        }
+    }
+    hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)])")
+    guard defaults.object(forKey: "kbdHUD") as? Bool ?? true,
+          Date().timeIntervalSince(lastWake) > 5 else { return }   // the EC may restore it after sleep
+    KeyboardHUD.shared.show(level: level)
+}
+
+/// White in Dark Mode, near-black in Light Mode, like the system indicator's text.
+let hudInk = NSColor(name: nil) { appearance in
+    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : NSColor(white: 0, alpha: 0.85)
+}
 
 final class LevelBar: NSView {
     var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
+    var steps = 3
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.height / 2
-        NSColor.labelColor.withAlphaComponent(0.15).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: r, yRadius: r).fill()
-        guard fraction > 0 else { return }
-        var f = bounds
-        f.size.width = max(bounds.height, bounds.width * fraction)
-        NSColor.labelColor.setFill()
-        NSBezierPath(roundedRect: f, xRadius: r, yRadius: r).fill()
+        let barH: CGFloat = 4
+        let bar = NSRect(x: 0, y: bounds.height - barH, width: bounds.width, height: barH)
+        let r = barH / 2
+        hudInk.withAlphaComponent(0.1).setFill()
+        NSBezierPath(roundedRect: bar, xRadius: r, yRadius: r).fill()
+        if fraction > 0 {
+            var f = bar
+            f.size.width = max(barH, bar.width * fraction)
+            hudInk.setFill()
+            NSBezierPath(roundedRect: f, xRadius: r, yRadius: r).fill()
+        }
+        // step dots under the bar, like the volume indicator's
+        hudInk.withAlphaComponent(0.14).setFill()
+        let d: CGFloat = 2
+        for i in 0..<steps {
+            let x = (bar.width - d) * CGFloat(i) / CGFloat(max(steps - 1, 1))
+            NSBezierPath(ovalIn: NSRect(x: x, y: 0, width: d, height: d)).fill()
+        }
+    }
+}
+
+/// The thin bright rim of a Liquid Glass panel: a hairline highlight that is a
+/// little stronger at the top, over the glass's own edge.
+final class GlassRim: NSView {
+    var radius: CGFloat = 25
+    override func draw(_ dirtyRect: NSRect) {
+        let outer = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius - 1, yRadius: radius - 1)
+        let ring = NSBezierPath()
+        ring.append(outer)
+        ring.append(inner)
+        ring.windingRule = .evenOdd
+        NSGraphicsContext.saveGraphicsState()
+        ring.addClip()
+        NSGradient(colors: [NSColor(white: 1, alpha: 0.55), NSColor(white: 1, alpha: 0.3),
+                            NSColor(white: 1, alpha: 0.45)])?.draw(in: bounds, angle: -90)
+        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
 final class KeyboardHUD {
     static let shared = KeyboardHUD()
-    private let size = NSSize(width: 300, height: 66)
+    // the system volume indicator: 293 x 63 pt, corner radius about 25 pt
+    private let size = NSSize(width: 293, height: 63)
+    private let radius: CGFloat = 25
     private var panel: NSPanel?
-    private let icon = NSImageView()
-    private let value = NSTextField(labelWithString: "")
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
+
+    private func symbol(_ name: String, x: CGFloat) -> NSImageView {
+        let v = NSImageView(frame: NSRect(x: x, y: 17, width: 16, height: 14))
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        v.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        v.contentTintColor = hudInk
+        return v
+    }
 
     private func makePanel() -> NSPanel {
         let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        p.hasShadow = false                       // the system indicator has none
         p.level = .statusBar
         p.ignoresMouseEvents = true
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         let content = NSView(frame: NSRect(origin: .zero, size: size))
-        icon.frame = NSRect(x: 18, y: 32, width: 22, height: 20)
-        icon.contentTintColor = .labelColor
         let title = NSTextField(labelWithString: "Keyboard Brightness")
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
-        title.frame = NSRect(x: 46, y: 33, width: 170, height: 17)
-        value.font = .systemFont(ofSize: 13)
-        value.textColor = .secondaryLabelColor
-        value.alignment = .right
-        value.frame = NSRect(x: 200, y: 33, width: 82, height: 17)
-        bar.frame = NSRect(x: 18, y: 15, width: size.width - 36, height: 6)
-        [icon, title, value, bar].forEach { content.addSubview($0) }
+        title.font = .systemFont(ofSize: 12, weight: .bold)
+        title.textColor = hudInk
+        title.frame = NSRect(x: 16, y: 37, width: size.width - 32, height: 16)
+        bar.frame = NSRect(x: 31, y: 14, width: size.width - 62, height: 12)
+        content.addSubview(title)
+        content.addSubview(symbol("light.min", x: 12))
+        content.addSubview(bar)
+        content.addSubview(symbol("light.max", x: size.width - 28))
 
-        let corner = size.height / 2
+        let rim = GlassRim(frame: content.frame)
+        rim.radius = radius
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: content.frame)
-            glass.cornerRadius = corner
+            glass.cornerRadius = radius
             glass.contentView = content
-            p.contentView = glass
+            let holder = NSView(frame: content.frame)
+            holder.addSubview(glass)
+            holder.addSubview(rim)
+            p.contentView = holder
         } else {
             let blur = NSVisualEffectView(frame: content.frame)
             blur.material = .hudWindow
             blur.blendingMode = .behindWindow
             blur.state = .active
             blur.wantsLayer = true
-            blur.layer?.cornerRadius = corner
+            blur.layer?.cornerRadius = radius
             blur.layer?.masksToBounds = true
             blur.addSubview(content)
+            blur.addSubview(rim)
             p.contentView = blur
         }
         return p
@@ -734,12 +806,7 @@ final class KeyboardHUD {
     func show(level: Int) {
         let p = panel ?? makePanel()
         panel = p
-        let symbol = level == 0 ? "light.min" : "light.max"
-        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        icon.alphaValue = level == 0 ? 0.5 : 1
-        value.stringValue = ["Off", "Low", "High"][min(max(level, 0), 2)]
-        bar.fraction = CGFloat(level) / 2
+        bar.fraction = CGFloat(min(max(level, 0), 2)) / 2
 
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
