@@ -5,30 +5,77 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  VERSION: "1.0"
+
 jobs:
   build:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build preference pane
+      - name: Icon
         run: |
-          P=build/HuaweiSMC.prefPane/Contents
-          mkdir -p $P/MacOS
-          cp Sources/Info.plist $P/Info.plist
+          mkdir -p build
+          swift Tools/make-icon.swift build/HuaweiSMC.iconset
+          iconutil -c icns build/HuaweiSMC.iconset -o build/HuaweiSMC.icns
+
+      - name: Helper app
+        run: |
+          APP="build/root/Library/Application Support/HuaweiSMC/HuaweiSMC Helper.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp Helper/Info.plist "$APP/Contents/Info.plist"
+          cp build/HuaweiSMC.icns "$APP/Contents/Resources/HuaweiSMC.icns"
+          swiftc -O -swift-version 5 -target x86_64-apple-macos13 Helper/hwsmc.swift \
+            -o "$APP/Contents/MacOS/hwsmc" \
+            -framework AppKit -framework IOKit -framework CoreAudio -framework CoreWLAN -framework UserNotifications
+          codesign -s - -f "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+
+      - name: Settings pane
+        run: |
+          PANE=build/root/Library/PreferencePanes/HuaweiSMC.prefPane
+          mkdir -p $PANE/Contents/MacOS $PANE/Contents/Resources
+          cp Pane/Info.plist $PANE/Contents/Info.plist
+          cp build/HuaweiSMC.icns $PANE/Contents/Resources/HuaweiSMC.icns
           swiftc -O -swift-version 5 -target x86_64-apple-macos13 -emit-library \
             -module-name HuaweiSMCPane \
             -Xlinker -install_name -Xlinker @rpath/HuaweiSMCPane \
-            -framework AppKit -framework PreferencePanes -framework IOKit \
-            Sources/HuaweiSMCPane.swift -o $P/MacOS/HuaweiSMCPane
-          codesign -s - -f --deep build/HuaweiSMC.prefPane
-          file $P/MacOS/HuaweiSMCPane
-          plutil -lint $P/Info.plist
+            -framework AppKit -framework PreferencePanes -framework SwiftUI -framework IOKit \
+            Pane/HuaweiSMCPane.swift Pane/PaneModel.swift Pane/PaneView.swift \
+            -o $PANE/Contents/MacOS/HuaweiSMCPane
+          codesign -s - -f --deep $PANE
+          plutil -lint $PANE/Contents/Info.plist
+
+      - name: LaunchAgent and uninstaller
+        run: |
+          mkdir -p build/root/Library/LaunchAgents
+          cp Helper/com.local.hwsmc.plist build/root/Library/LaunchAgents/
+          chmod 644 build/root/Library/LaunchAgents/com.local.hwsmc.plist
+          plutil -lint build/root/Library/LaunchAgents/com.local.hwsmc.plist
+          cp Installer/uninstall.sh "build/root/Library/Application Support/HuaweiSMC/uninstall.sh"
+          chmod 755 "build/root/Library/Application Support/HuaweiSMC/uninstall.sh"
+
+      - name: Installer package
+        run: |
+          chmod 755 Installer/scripts/*
+          pkgbuild --analyze --root build/root build/component.plist
+          n=0
+          while plutil -extract $n.BundleIsRelocatable raw build/component.plist >/dev/null 2>&1; do
+            plutil -replace $n.BundleIsRelocatable -bool NO build/component.plist
+            n=$((n+1))
+          done
+          pkgbuild --root build/root --component-plist build/component.plist \
+            --scripts Installer/scripts --identifier com.local.HuaweiSMCGUI \
+            --version "$VERSION" --install-location / build/HuaweiSMCGUI-component.pkg
+          productbuild --distribution Installer/distribution.xml --resources Installer/resources \
+            --package-path build build/HuaweiSMC.pkg
+          pkgutil --payload-files build/HuaweiSMC.pkg
 
       - name: Zip
         run: |
           cd build
-          zip -r HuaweiSMCGUI.zip HuaweiSMC.prefPane
+          zip -r HuaweiSMCGUI.zip HuaweiSMC.pkg
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
