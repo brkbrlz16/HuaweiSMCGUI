@@ -24,7 +24,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.9"
+let HELPER_VERSION = "1.0.10"
 
 // MARK: - Event codes (must match the kext)
 
@@ -215,9 +215,21 @@ func setupNotifications() {
 }
 
 /// Renders an SF Symbol to a PNG for the notification (Apple's own symbol set).
+/// Dark Mode right now (also when Light/Dark switches automatically).
+func isDarkMode() -> Bool {
+    if let app = NSApp {
+        return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+    return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+}
+
 func symbolAttachment(_ name: String) -> UNNotificationAttachment? {
+    // The icon is a picture made when the banner is posted, so it can't follow
+    // later appearance changes; draw it for the appearance in use right now:
+    // near-white in Dark Mode, near-black in Light Mode.
     let config = NSImage.SymbolConfiguration(pointSize: 96, weight: .regular)
-        .applying(NSImage.SymbolConfiguration(hierarchicalColor: .systemBlue))
+        .applying(NSImage.SymbolConfiguration(hierarchicalColor: isDarkMode() ? NSColor(white: 0.93, alpha: 1)
+                                                                              : NSColor(white: 0.16, alpha: 1)))
     guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil),
           let symbol = base.withSymbolConfiguration(config) else { return nil }
     let side = 256
@@ -357,6 +369,12 @@ func toggleMic() {
         }
     }
     updateMicLED()
+    if micIsMuted() {
+        notify("Microphone Muted", "Apps can't hear you until you press the mute key again.",
+               symbol: "mic.slash.fill", id: "mic")
+    } else {
+        notify("Microphone Unmuted", "Apps can hear you again.", symbol: "mic.fill", id: "mic")
+    }
 }
 
 var lastLED: Int = -1
@@ -410,6 +428,9 @@ let btSet: BTSetPower? = {
 }()
 
 func toggleAirplane() {
+    // Needs NSBluetoothAlwaysUsageDescription in Info.plist (1.0.10): without it,
+    // macOS ends the app the moment it reads the Bluetooth state (1.0-1.0.9).
+    hlog("airplane key")
     let wifi = CWWiFiClient.shared().interface()
     let wifiOn = wifi?.powerOn() ?? false
     let btOn = (btGet?() ?? 0) != 0

@@ -17,7 +17,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.9</string>
+	<string>1.0.10</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>CFBundleIconFile</key>
@@ -26,6 +26,8 @@
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>HuaweiSMC turns Bluetooth off and on again when you press the airplane mode key (F9).</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Helper for the HuaweiSMC kext on the Huawei MateBook 16</string>
 </dict>
