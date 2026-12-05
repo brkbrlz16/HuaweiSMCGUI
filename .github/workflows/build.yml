@@ -37,12 +37,12 @@ jobs:
           PANE=build/root/Library/PreferencePanes/HuaweiSMC.prefPane
           mkdir -p $PANE/Contents/MacOS $PANE/Contents/Resources
           cp Pane/Info.plist $PANE/Contents/Info.plist
-          cp build/HuaweiSMC.icns $PANE/Contents/Resources/HuaweiSMC.icns
+          cp build/HuaweiSMC.icns $PANE/Contents/Resources/SidebarIcon.icns
           swiftc -O -swift-version 5 -target x86_64-apple-macos13 -emit-library \
             -module-name HuaweiSMCPane \
             -Xlinker -install_name -Xlinker @rpath/HuaweiSMCPane \
             -framework AppKit -framework PreferencePanes -framework SwiftUI -framework IOKit \
-            Pane/HuaweiSMCPane.swift Pane/PaneModel.swift Pane/PaneView.swift \
+            Pane/HuaweiSMCPane.swift Pane/PaneModel.swift Pane/PaneView.swift Pane/SettingsStyle.swift \
             -o $PANE/Contents/MacOS/HuaweiSMCPane
           codesign -s - -f --deep $PANE
           plutil -lint $PANE/Contents/Info.plist
