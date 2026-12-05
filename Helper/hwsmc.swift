@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.16"
+let HELPER_VERSION = "1.0.17"
 
 // MARK: - Event codes (must match the kext)
 
@@ -754,6 +754,7 @@ final class KeyboardHUD {
     private let margin: CGFloat = 24
     private var panel: HUDPanel?
     private var glassView: NSView?
+    private var dimView: NSView?
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
 
@@ -816,6 +817,15 @@ final class KeyboardHUD {
             glass.cornerRadius = radius
             glass.contentView = content
             glassView = glass
+            // A dark wash *under* the glass, in its shape: the glass refracts and
+            // shows it like anything else behind it, so it stays see-through.
+            // (glass.tintColor colours the glass itself and makes it opaque.)
+            let dim = NSView(frame: glassFrame)
+            dim.wantsLayer = true
+            dim.layer?.cornerRadius = radius
+            dim.layer?.cornerCurve = .continuous
+            dimView = dim
+            holder.addSubview(dim)
             holder.addSubview(glass)
             p.contentView = holder
             p.forceActiveAppearance()
@@ -835,10 +845,10 @@ final class KeyboardHUD {
         return p
     }
 
-    /// The system indicator dims its clear glass in Dark Mode (it reads darker
-    /// than the wallpaper around it); clear glass on its own brightens it.
-    /// Tunable: hwsmc kbdhud tint dark|light 0..0.8 (black, alpha).
-    static let defaultTint: [String: Double] = ["dark": 0.3, "light": 0.0]
+    /// The system indicator reads darker than the wallpaper around it in Dark
+    /// Mode; clear glass on its own brightens it. Tunable:
+    /// hwsmc kbdhud tint dark|light 0..0.8 (black wash under the glass).
+    static let defaultTint: [String: Double] = ["dark": 0.25, "light": 0.0]
     static func tint(_ mode: String) -> Double {
         (defaults.object(forKey: "kbdHUDTint-\(mode)") as? Double) ?? defaultTint[mode] ?? 0
     }
@@ -851,10 +861,8 @@ final class KeyboardHUD {
         // Follow the system appearance explicitly (the panel is drawn as active)
         let dark = isDarkMode()
         p.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
-            let a = KeyboardHUD.tint(dark ? "dark" : "light")
-            glass.tintColor = a > 0 ? NSColor(white: 0, alpha: CGFloat(a)) : nil
-        }
+        let a = KeyboardHUD.tint(dark ? "dark" : "light")
+        dimView?.layer?.backgroundColor = NSColor(white: 0, alpha: CGFloat(a)).cgColor
 
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
@@ -981,7 +989,7 @@ func usage() -> Never {
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
-           hwsmc kbdhud tint dark|light 0..0.8   darken the glass (default dark 0.3, light 0)
+           hwsmc kbdhud tint dark|light 0..0.8   darken behind the glass (default dark 0.25, light 0)
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
