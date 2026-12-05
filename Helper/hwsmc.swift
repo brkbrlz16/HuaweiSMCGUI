@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.20"
+let HELPER_VERSION = "1.0.21"
 
 // MARK: - Event codes (must match the kext)
 
@@ -754,6 +754,19 @@ final class KeyboardHUD {
     private let margin: CGFloat = 24
     private var panel: HUDPanel?
     private var glassView: NSView?
+    let titleField = NSTextField(labelWithString: "Keyboard Brightness")
+    /// Explorer only: the glass's private "variant" (AppKit has more glass
+    /// recipes than the two public styles; the system indicators use one of them).
+    func setVariant(_ v: Int?) {
+        guard let glass = glassView, let v else { return }
+        let sel = NSSelectorFromString("set_variant:")
+        guard glass.responds(to: sel), let imp = glass.method(for: sel) else {
+            titleField.stringValue = "No private variants on this macOS"; return
+        }
+        typealias SetInt = @convention(c) (AnyObject, Selector, Int) -> Void
+        unsafeBitCast(imp, to: SetInt.self)(glass, sel, v)
+        titleField.stringValue = "Glass variant \(v)"
+    }
     private var dimView: NSView?
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
@@ -796,7 +809,7 @@ final class KeyboardHUD {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         let content = NSView(frame: NSRect(origin: .zero, size: size))
-        let title = NSTextField(labelWithString: "Keyboard Brightness")
+        let title = titleField
         title.font = .systemFont(ofSize: 12, weight: .semibold)
         title.textColor = hudInk
         title.frame = NSRect(x: 16, y: 37, width: size.width - 32, height: 16)
@@ -862,9 +875,10 @@ final class KeyboardHUD {
         (defaults.object(forKey: "kbdHUDDim-\(mode)") as? Double) ?? defaultDim[mode] ?? 0
     }
 
-    func show(level: Int) {
+    func show(level: Int, hold: Double = 1.6) {
         let p = panel ?? makePanel()
         panel = p
+        if let v = defaults.object(forKey: "kbdHUDVariant") as? Int { setVariant(v); titleField.stringValue = "Keyboard Brightness" }
         bar.fraction = CGFloat(min(max(level, 0), 2)) / 2
 
         // Follow the system appearance explicitly (the panel is drawn as active)
@@ -890,7 +904,7 @@ final class KeyboardHUD {
                                                  completionHandler: { if p.alphaValue == 0 { p.orderOut(nil) } })
         }
         hide = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
     }
 }
 
@@ -999,6 +1013,8 @@ func usage() -> Never {
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
            hwsmc kbdhud dim dark|light 0..0.6   dimming layer opacity (default dark 0.35, light 0)
            hwsmc kbdhud dimpos under|over       dimming layer behind the glass (Apple's way) or on it
+           hwsmc kbdhud explore [from] [to]     cycle the glass's private variants (default 0..23)
+           hwsmc kbdhud variant N|off           use variant N for the indicator
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -1078,6 +1094,36 @@ case "kbdhud":
         defaults.set(args[2] == "on", forKey: "kbdHUD")
         defaults.synchronize()
         print("Keyboard brightness indicator \(args[2]). The helper reads this setting on each F3 press.")
+        exit(0)
+    case "explore":
+        // hwsmc kbdhud explore [from] [to]: clear glass, no dimming, one private
+        // variant every 3 s, its number in the title. Note the ones that look
+        // like the system's Display indicator.
+        let from = args.count >= 4 ? Int(args[3]) ?? 0 : 0
+        let to = args.count >= 5 ? Int(args[4]) ?? 23 : 23
+        defaults.set("clear", forKey: "kbdHUDStyle")
+        defaults.set("under", forKey: "kbdHUDDimPos")
+        defaults.set(0.0, forKey: "kbdHUDDim-dark")
+        defaults.set(0.0, forKey: "kbdHUDDim-light")
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let list = Array(min(from, to)...max(from, to))
+        for (i, v) in list.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 3.0) {
+                KeyboardHUD.shared.show(level: 1, hold: 2.9)
+                KeyboardHUD.shared.setVariant(v)
+                print("variant \(v)")
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(list.count) * 3.0 + 0.5) { exit(0) }
+        app.run()
+    case "variant":
+        // hwsmc kbdhud variant N|off: use a private variant for the real indicator
+        guard args.count == 4 else { usage() }
+        if args[3] == "off" { defaults.removeObject(forKey: "kbdHUDVariant") }
+        else if let v = Int(args[3]) { defaults.set(v, forKey: "kbdHUDVariant") } else { usage() }
+        defaults.synchronize()
+        print("Saved. The helper uses it from its next start; hwsmc kbdhud test shows it now.")
         exit(0)
     case "test":
         // shows the three levels in this process (the helper shows it on F3)
