@@ -1,8 +1,8 @@
 // HuaweiSMC settings pane: the view.
 //
-// Built with SwiftUI's grouped Form, the same layout System Settings uses for
-// its own pages, so rows, switches, menus and section footers look native on
-// every macOS version (including the macOS 26 design).
+// Laid out like System Settings' own pages (see SettingsStyle.swift). Every
+// row is always present, so the page keeps the same height and the size
+// reported to System Settings stays right.
 
 import SwiftUI
 import AppKit
@@ -19,7 +19,7 @@ struct PaneView: View {
     }
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: SettingsMetrics.groupSpacing) {
             header
             if model.kextLoaded {
                 powerSection
@@ -32,7 +32,8 @@ struct PaneView: View {
                 missingKextSection
             }
         }
-        .formStyle(.grouped)
+        .padding(SettingsMetrics.pageInset)
+        .frame(width: SettingsMetrics.paneWidth, alignment: .topLeading)
         .onAppear { syncDraft() }
         .onChange(of: model.customLimit) { _ in syncDraft() }
         .alert("Use a custom charge limit?", isPresented: $confirmLimit) {
@@ -55,7 +56,7 @@ struct PaneView: View {
     // MARK: Header
 
     private var header: some View {
-        Section {
+        SettingsGroup {
             HStack(spacing: 14) {
                 Image(nsImage: NSImage(named: NSImage.computerName) ?? NSImage())
                     .resizable()
@@ -63,18 +64,17 @@ struct PaneView: View {
                     .frame(width: 64, height: 64)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Huawei MateBook 16")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 15, weight: .semibold))
                     Text(model.cpuName)
                         .foregroundStyle(.secondary)
-                    if model.kextLoaded {
-                        Text("HuaweiSMC \(model.kextVersion)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(model.kextLoaded ? "HuaweiSMC \(model.kextVersion)" : "HuaweiSMC kext not loaded")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
@@ -99,43 +99,30 @@ struct PaneView: View {
     }
 
     private var powerSection: some View {
-        Section {
-            LabeledContent("Battery") {
+        SettingsGroup(header: "Power",
+                      footer: "Performance mode lets the processor use up to 54 W while your Mac is plugged in. It turns off when your Mac sleeps or restarts, and needs at least 20% battery. You can also press Fn-P.") {
+            SettingsRow(title: "Battery") {
                 HStack(spacing: 6) {
-                    Text(batteryState).foregroundStyle(.secondary)
-                    Text(model.percent.map { "\($0)%" } ?? "–").monospacedDigit()
+                    Text(batteryState).foregroundColor(.secondary)
+                    Text(model.percent.map { "\($0)%" } ?? "–").monospacedDigit().foregroundColor(.secondary)
                     Image(systemName: batterySymbol)
                         .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(model.isCharging ? Color.green : Color.primary)
+                        .foregroundStyle(model.isCharging ? Color.green : Color.secondary)
                 }
             }
-            LabeledContent("Power Source") {
-                if model.onAC {
-                    Text(chargerText)
-                } else {
-                    Text("Battery")
-                }
+            SettingsDivider()
+            SettingsRow("Power Source", value: model.onAC ? chargerText : "Battery")
+            SettingsDivider()
+            SettingsRow("Power Use", value: model.batteryDrawWatts.map { Fmt.watts($0) } ?? "Supplied by the charger")
+            SettingsDivider()
+            SettingsRow(title: "Performance Mode", subtitle: perfSubtitle) {
+                Toggle("", isOn: Binding(get: { model.perfOn }, set: { model.setPerf($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!model.perfAllowed && !model.perfOn)
             }
-            if let w = model.batteryDrawWatts {
-                LabeledContent("Power Use") {
-                    Text(Fmt.watts(w)).monospacedDigit()
-                }
-            }
-            Toggle(isOn: Binding(get: { model.perfOn }, set: { model.setPerf($0) })) {
-                Text("Performance Mode")
-                Text(perfSubtitle)
-            }
-            .toggleStyle(.switch)
-            .disabled(!model.perfAllowed && !model.perfOn)
-            if let limits = model.limits {
-                LabeledContent("Processor Power Limits") {
-                    Text(limitsText(limits)).monospacedDigit()
-                }
-            }
-        } header: {
-            Text("Power")
-        } footer: {
-            Text("Performance mode lets the processor use up to 54 W while your Mac is plugged in. It turns off when your Mac sleeps or restarts, and needs at least 20% battery. You can also press Fn-P.")
+            SettingsDivider()
+            SettingsRow("Processor Power Limits", value: model.limits.map { limitsText($0) } ?? "–")
         }
     }
 
@@ -171,6 +158,7 @@ struct PaneView: View {
     }
 
     private var macOSStatus: String {
+        if model.macOSLimit == nil { return "Not Available" }
         if model.customLimit > 0 { return "Overridden by Custom Limit" }
         if !model.macOSLimitSupported { return "Not Available" }
         if let held = model.macOSHoldingAt { return "Holding Charge at \(held)%" }
@@ -178,48 +166,43 @@ struct PaneView: View {
     }
 
     private var chargingSection: some View {
-        Section {
-            if model.macOSLimit != nil {
-                LabeledContent("macOS Battery Management") {
-                    Text(macOSStatus)
+        let on = model.customLimit > 0
+        return SettingsGroup(header: "Charging", footer: chargingFooter) {
+            SettingsRow("macOS Battery Management", value: macOSStatus)
+            SettingsDivider()
+            SettingsRow(title: "Custom Charge Limit", subtitle: "Overrides macOS battery management") {
+                Toggle("", isOn: Binding(
+                    get: { on },
+                    set: { newValue in
+                        if newValue { confirmLimit = true } else { model.setChargeLimit(0) }
+                    }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            SettingsDivider()
+            SettingsRow(title: "Charge Limit") {
+                HStack(spacing: 10) {
+                    Slider(value: $limitDraft, in: 50...100, step: 5, onEditingChanged: { editing in
+                        // apply on release only: every change is an NVRAM write
+                        if !editing && on && Int(limitDraft) != model.customLimit {
+                            model.setChargeLimit(Int(limitDraft))
+                        }
+                    })
+                    .frame(width: 200)
+                    Text("\(Int(limitDraft))%")
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                        .frame(width: 40, alignment: .trailing)
                 }
+                .disabled(!on)
             }
-            Toggle(isOn: Binding(
-                get: { model.customLimit > 0 },
-                set: { on in
-                    if on { confirmLimit = true } else { model.setChargeLimit(0) }
-                })) {
-                Text("Custom Charge Limit")
-                Text("Overrides macOS battery management")
-            }
-            .toggleStyle(.switch)
-            if model.customLimit > 0 {
-                LabeledContent("Charge Limit") {
-                    HStack(spacing: 10) {
-                        Slider(value: $limitDraft, in: 50...100, step: 5, onEditingChanged: { editing in
-                            // apply on release only: every change is an NVRAM write
-                            if !editing && Int(limitDraft) != model.customLimit {
-                                model.setChargeLimit(Int(limitDraft))
-                            }
-                        })
-                        .frame(width: 200)
-                        Text("\(Int(limitDraft))%")
-                            .monospacedDigit()
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                }
-            }
-        } header: {
-            Text("Charging")
-        } footer: {
-            Text(chargingFooter)
         }
     }
 
     private var chargingFooter: String {
         let limit = model.customLimit
         guard limit > 0 else {
-            return "macOS manages charging. A custom limit is only needed if you want your battery held at a fixed level."
+            return "macOS manages charging. A custom limit is only needed if you want your battery held at a fixed level. Choose the limit, then turn it on."
         }
         let resume = "Charging stops at \(limit)% and resumes below \(limit - 5)%."
         if model.limitStore.contains("failed") {
@@ -235,11 +218,12 @@ struct PaneView: View {
     // MARK: Battery Health
 
     private var healthSection: some View {
-        Section {
-            LabeledContent("Maximum Capacity") {
+        SettingsGroup(header: "Battery Health", footer: healthFooter) {
+            SettingsRow(title: "Maximum Capacity") {
                 HStack(spacing: 8) {
                     Text(model.details.flatMap { ($0["health-pct"] as? NSNumber)?.intValue }.map { "\($0)%" } ?? "–")
                         .monospacedDigit()
+                        .foregroundColor(.secondary)
                     Button {
                         showBatteryInfo = true
                     } label: {
@@ -249,14 +233,9 @@ struct PaneView: View {
                     .help("Battery Information")
                 }
             }
-            LabeledContent("Cycle Count") {
-                Text(model.details.flatMap { ($0["cycles"] as? NSNumber)?.intValue }.map { Fmt.int($0) } ?? "–")
-                    .monospacedDigit()
-            }
-        } header: {
-            Text("Battery Health")
-        } footer: {
-            Text(healthFooter)
+            SettingsDivider()
+            SettingsRow("Cycle Count",
+                        value: model.details.flatMap { ($0["cycles"] as? NSNumber)?.intValue }.map { Fmt.int($0) } ?? "–")
         }
     }
 
@@ -272,13 +251,22 @@ struct PaneView: View {
 
     private var thermalSection: some View {
         let t = model.temperatures
-        return Section("Temperatures and Fans") {
-            LabeledContent("Processor") { Text(Fmt.temp(t["cpu"])).monospacedDigit() }
-            LabeledContent("Memory") { Text(Fmt.temp(t["ddr"])).monospacedDigit() }
-            LabeledContent("Mainboard") { Text(Fmt.temp(t["mainboard"])).monospacedDigit() }
-            LabeledContent("Battery") { Text(Fmt.temp(t["battery"])).monospacedDigit() }
-            LabeledContent("Left Fan") { Text(Fmt.rpm(model.k("fan-left-rpm"))).monospacedDigit() }
-            LabeledContent("Right Fan") { Text(Fmt.rpm(model.k("fan-right-rpm"))).monospacedDigit() }
+        return SettingsGroup(header: "Temperatures and Fans") {
+            Group {
+                SettingsRow("Processor", value: Fmt.temp(t["cpu"]))
+                SettingsDivider()
+                SettingsRow("Memory", value: Fmt.temp(t["ddr"]))
+                SettingsDivider()
+                SettingsRow("Mainboard", value: Fmt.temp(t["mainboard"]))
+                SettingsDivider()
+                SettingsRow("Battery", value: Fmt.temp(t["battery"]))
+            }
+            SettingsDivider()
+            Group {
+                SettingsRow("Left Fan", value: Fmt.rpm(model.k("fan-left-rpm")))
+                SettingsDivider()
+                SettingsRow("Right Fan", value: Fmt.rpm(model.k("fan-right-rpm")))
+            }
         }
     }
 
@@ -287,55 +275,55 @@ struct PaneView: View {
     private let timeouts = [5, 10, 15, 30, 60, 300, 0]
 
     private var keyboardSection: some View {
-        Section {
-            Picker("Turn keyboard backlight off after inactivity",
-                   selection: Binding(get: { model.backlightTimeout }, set: { model.setBacklightTimeout($0) })) {
-                ForEach(timeouts, id: \.self) { Text(Fmt.timeout($0)).tag($0) }
+        SettingsGroup(header: "Keyboard",
+                      footer: "Keep Fn Key Priority on Functions for the macOS setting “Use F1, F2, etc. keys as standard function keys” to work as labelled. Press the Huawei key (F10) to open these settings.") {
+            SettingsRow(title: "Turn keyboard backlight off after inactivity") {
+                Picker("", selection: Binding(get: { model.backlightTimeout }, set: { model.setBacklightTimeout($0) })) {
+                    ForEach(timeouts, id: \.self) { Text(Fmt.timeout($0)).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
             }
-            Picker(selection: Binding(get: { model.fnHotkeys }, set: { model.setFnHotkeys($0) })) {
-                Text("Functions").tag(false)
-                Text("Hotkeys").tag(true)
-            } label: {
-                Text("Fn Key Priority")
-                Text("Shared with Huawei PC Manager in Windows")
+            SettingsDivider()
+            SettingsRow(title: "Fn Key Priority", subtitle: "Shared with Huawei PC Manager in Windows") {
+                Picker("", selection: Binding(get: { model.fnHotkeys }, set: { model.setFnHotkeys($0) })) {
+                    Text("Functions").tag(false)
+                    Text("Hotkeys").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
             }
-            .pickerStyle(.segmented)
-        } header: {
-            Text("Keyboard")
-        } footer: {
-            Text("Keep Fn Key Priority on Functions for the macOS setting “Use F1, F2, etc. keys as standard function keys” to work as labelled. Press the Huawei key (F10) to open these settings.")
         }
     }
 
     // MARK: About
 
     private var aboutSection: some View {
-        Section {
-            LabeledContent("HuaweiSMC Helper") {
+        SettingsGroup(header: "About",
+                      footer: model.helperRunning ? nil : "The helper handles the Fn keys for microphone and airplane mode, notifications and the Huawei key. Reinstall HuaweiSMC.pkg to start it again.") {
+            SettingsRow(title: "HuaweiSMC Helper") {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(model.helperRunning ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(model.helperRunning ? "Running" : "Not Running")
+                    Text(model.helperRunning ? "Running" : "Not Running").foregroundColor(.secondary)
                 }
             }
-            LabeledContent("Kext") { Text(model.kextVersion) }
-            LabeledContent("Settings") { Text(PANE_VERSION) }
-        } header: {
-            Text("About")
-        } footer: {
-            if !model.helperRunning {
-                Text("The helper handles the Fn keys for microphone and airplane mode, notifications and the Huawei key. Reinstall HuaweiSMC.pkg to start it again.")
-            }
+            SettingsDivider()
+            SettingsRow("Kext", value: model.kextVersion)
+            SettingsDivider()
+            SettingsRow("Settings", value: PANE_VERSION)
         }
     }
 
     private var missingKextSection: some View {
-        Section {
-            Label("The HuaweiSMC kext isn't loaded", systemImage: "exclamationmark.triangle.fill")
-                .symbolRenderingMode(.multicolor)
-            Text("Add HuaweiSMC.kext to your OpenCore EFI (Kernel → Add, after Lilu and VirtualSMC), then restart your Mac.")
-                .foregroundStyle(.secondary)
+        SettingsGroup(footer: "Add HuaweiSMC.kext to your OpenCore EFI (Kernel → Add, after Lilu and VirtualSMC), then restart your Mac.") {
+            SettingsRow(title: "The HuaweiSMC kext isn't loaded") {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .symbolRenderingMode(.multicolor)
+            }
         }
     }
 }

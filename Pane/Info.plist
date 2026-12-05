@@ -15,17 +15,17 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.2</string>
+	<string>1.0.3</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>4</string>
 	<key>CFBundleIconFile</key>
-	<string>HuaweiSMC</string>
+	<string>SidebarIcon</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSPrincipalClass</key>
 	<string>HuaweiSMCPane</string>
 	<key>NSPrefPaneIconFile</key>
-	<string>HuaweiSMC.icns</string>
+	<string>SidebarIcon.icns</string>
 	<key>NSPrefPaneIconLabel</key>
 	<string>HuaweiSMC</string>
 </dict>

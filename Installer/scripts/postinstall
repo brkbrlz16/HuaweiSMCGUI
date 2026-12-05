@@ -19,6 +19,9 @@ for pattern in "com.apple.macbookpro-16*" "com.apple.macbookpro-15*" "com.apple.
 done
 codesign -s - -f --deep "$HELPER" >/dev/null 2>&1
 
+# The sidebar caches pane icons: make it reload ours
+touch "$PANE" "$PANE/Contents/Info.plist"
+
 # 2. Ownership and permissions
 chown -R root:wheel "$APPDIR" "$PANE" "$AGENT"
 chmod 644 "$AGENT"
