@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.13"
+let HELPER_VERSION = "1.0.14"
 
 // MARK: - Event codes (must match the kext)
 
@@ -720,25 +720,6 @@ final class LevelBar: NSView {
     }
 }
 
-/// The thin bright rim of a Liquid Glass panel: a hairline highlight that is a
-/// little stronger at the top, over the glass's own edge.
-final class GlassRim: NSView {
-    var radius: CGFloat = 25
-    override func draw(_ dirtyRect: NSRect) {
-        let outer = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
-        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius - 1, yRadius: radius - 1)
-        let ring = NSBezierPath()
-        ring.append(outer)
-        ring.append(inner)
-        ring.windingRule = .evenOdd
-        NSGraphicsContext.saveGraphicsState()
-        ring.addClip()
-        NSGradient(colors: [NSColor(white: 1, alpha: 0.55), NSColor(white: 1, alpha: 0.3),
-                            NSColor(white: 1, alpha: 0.45)])?.draw(in: bounds, angle: -90)
-        NSGraphicsContext.restoreGraphicsState()
-    }
-}
-
 final class KeyboardHUD {
     static let shared = KeyboardHUD()
     // the system volume indicator: 293 x 63 pt, corner radius about 25 pt
@@ -748,10 +729,27 @@ final class KeyboardHUD {
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
 
-    private func symbol(_ name: String, x: CGFloat) -> NSImageView {
-        let v = NSImageView(frame: NSRect(x: x, y: 17, width: 16, height: 14))
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        v.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    /// Right: the keyboard "brightness up" glyph. Left: the same glyph without
+    /// its rays, i.e. the light switched off (SF Symbols has no "light.off").
+    private func icon(off: Bool, x: CGFloat) -> NSImageView {
+        let v = NSImageView(frame: NSRect(x: x, y: 16, width: 18, height: 16))
+        let cfg = NSImage.SymbolConfiguration(pointSize: off ? 11 : 12, weight: .semibold)
+        guard let full = NSImage(systemSymbolName: "light.max", accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg) else { return v }
+        if off {
+            let lineW = (full.size.width * 0.5).rounded()
+            let img = NSImage(size: full.size, flipped: false) { rect in
+                let line = NSRect(x: (rect.width - lineW) / 2, y: rect.height * 0.08, width: lineW, height: 1.8)
+                NSColor.black.setFill()
+                NSBezierPath(roundedRect: line, xRadius: 0.9, yRadius: 0.9).fill()
+                return true
+            }
+            img.isTemplate = true
+            v.image = img
+        } else {
+            v.image = full
+        }
+        v.imageAlignment = .alignCenter
         v.contentTintColor = hudInk
         return v
     }
@@ -769,25 +767,25 @@ final class KeyboardHUD {
 
         let content = NSView(frame: NSRect(origin: .zero, size: size))
         let title = NSTextField(labelWithString: "Keyboard Brightness")
-        title.font = .systemFont(ofSize: 12, weight: .bold)
+        title.font = .systemFont(ofSize: 12, weight: .semibold)
         title.textColor = hudInk
         title.frame = NSRect(x: 16, y: 37, width: size.width - 32, height: 16)
         bar.frame = NSRect(x: 31, y: 14, width: size.width - 62, height: 12)
         content.addSubview(title)
-        content.addSubview(symbol("light.min", x: 12))
+        content.addSubview(icon(off: true, x: 11))
         content.addSubview(bar)
-        content.addSubview(symbol("light.max", x: size.width - 28))
+        content.addSubview(icon(off: false, x: size.width - 29))
 
-        let rim = GlassRim(frame: content.frame)
-        rim.radius = radius
         if #available(macOS 26.0, *) {
+            // Real Liquid Glass: the system draws the lensing, the edge
+            // highlights and the tint from what's behind. "Clear" is the
+            // see-through variant the system indicators use; no rim or tint of
+            // our own on top, or it stops looking like glass.
             let glass = NSGlassEffectView(frame: content.frame)
+            glass.style = .clear
             glass.cornerRadius = radius
             glass.contentView = content
-            let holder = NSView(frame: content.frame)
-            holder.addSubview(glass)
-            holder.addSubview(rim)
-            p.contentView = holder
+            p.contentView = glass
         } else {
             let blur = NSVisualEffectView(frame: content.frame)
             blur.material = .hudWindow
@@ -797,7 +795,6 @@ final class KeyboardHUD {
             blur.layer?.cornerRadius = radius
             blur.layer?.masksToBounds = true
             blur.addSubview(content)
-            blur.addSubview(rim)
             p.contentView = blur
         }
         return p
