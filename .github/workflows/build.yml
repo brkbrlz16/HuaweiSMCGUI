@@ -1,0 +1,37 @@
+name: Build HuaweiSMCGUI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build preference pane
+        run: |
+          P=build/HuaweiSMC.prefPane/Contents
+          mkdir -p $P/MacOS
+          cp Sources/Info.plist $P/Info.plist
+          swiftc -O -swift-version 5 -target x86_64-apple-macos13 -emit-library \
+            -module-name HuaweiSMCPane \
+            -Xlinker -install_name -Xlinker @rpath/HuaweiSMCPane \
+            -framework AppKit -framework PreferencePanes -framework IOKit \
+            Sources/HuaweiSMCPane.swift -o $P/MacOS/HuaweiSMCPane
+          codesign -s - -f --deep build/HuaweiSMC.prefPane
+          file $P/MacOS/HuaweiSMCPane
+          plutil -lint $P/Info.plist
+
+      - name: Zip
+        run: |
+          cd build
+          zip -r HuaweiSMCGUI.zip HuaweiSMC.prefPane
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuaweiSMCGUI
+          path: build/HuaweiSMCGUI.zip
