@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.0.6"
+let PANE_VERSION = "1.0.8"
 
 final class PaneModel: NSObject, ObservableObject {
 
@@ -50,7 +50,9 @@ final class PaneModel: NSObject, ObservableObject {
         _ = send("HWSMC-Refresh", details ? 2 : 1, quiet: true)
         kext = Self.properties(of: "HuaweiSMCWMI")
         battery = Self.properties(of: "AppleSmartBattery")
-        macOSLimit = Self.properties(of: "SMCBatteryManager")?["ChargeLimit"] as? [String: Any]
+        // kext 0.4.5 passes the fork's state on: this sandboxed pane can't read the fork itself
+        macOSLimit = (kext?["macos-charge-limit"] as? [String: Any])
+            ?? (Self.properties(of: "SMCBatteryManager")?["ChargeLimit"] as? [String: Any])
         readPowerSources()
     }
 

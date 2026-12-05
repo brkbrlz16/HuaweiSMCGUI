@@ -157,12 +157,14 @@ struct PaneView: View {
         return s
     }
 
+    // What macOS last asked the VirtualSMC fork for. The pane can't see whether
+    // macOS's own switch in Battery settings is on, only what macOS requested.
     private var macOSStatus: String {
-        if model.macOSLimit == nil { return "Not Available" }
         if model.customLimit > 0 { return "Overridden by Custom Limit" }
-        if !model.macOSLimitSupported { return "Not Available" }
+        if model.macOSLimit == nil { return "Battery Driver Not Found" }
+        if !model.macOSLimitSupported { return "Not Supported by Battery Driver" }
         if let held = model.macOSHoldingAt { return "Holding Charge at \(held)%" }
-        return "On, Not Limiting"
+        return "Not Limiting"
     }
 
     private var chargingSection: some View {

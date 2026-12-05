@@ -11,8 +11,8 @@ import SwiftUI
 import AppKit
 
 enum SettingsMetrics {
-    static let paneWidth: CGFloat = 660       // what System Settings shows of a pane (668 overflowed slightly)
-    static let pageInset: CGFloat = 40
+    static let paneWidth: CGFloat = 660       // what System Settings shows of a pane
+    static let pageInset: CGFloat = 40        // margin around the groups (narrower groups, centered)
     static let groupSpacing: CGFloat = 22
     static let rowInsetH: CGFloat = 10
     static let rowInsetV: CGFloat = 9
