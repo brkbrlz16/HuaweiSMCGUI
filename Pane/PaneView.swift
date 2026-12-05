@@ -161,7 +161,7 @@ struct PaneView: View {
     // macOS's own switch in Battery settings is on, only what macOS requested.
     private var macOSStatus: String {
         if model.customLimit > 0 { return "Overridden by Custom Limit" }
-        if model.macOSLimit == nil { return "Battery Driver Not Found" }
+        if model.macOSLimit == nil { return "Status Unavailable" }
         if !model.macOSLimitSupported { return "Not Supported by Battery Driver" }
         if let held = model.macOSHoldingAt { return "Holding Charge at \(held)%" }
         return "Not Limiting"
