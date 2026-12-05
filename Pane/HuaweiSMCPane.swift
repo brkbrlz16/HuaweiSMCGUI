@@ -26,10 +26,34 @@ final class PaneRootView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    /// The view whose size is the visible area: the clip view of System
-    /// Settings' scroll view if there is one, else our superview.
+    /// The view whose size is the visible area: the nearest clip view above
+    /// us (System Settings' scroll view) if there is one, else our superview.
     private var container: NSView? {
-        enclosingScrollView?.contentView ?? superview
+        var v = superview
+        while let cur = v {
+            if cur is NSClipView { return cur }
+            v = cur.superview
+        }
+        return superview
+    }
+
+    private var logged = 0
+
+    /// Writes the views around the pane to the system log (1.0.2 diagnostics):
+    ///   log show --last 5m --predicate 'eventMessage CONTAINS "HuaweiSMCPane"'
+    private func logHierarchy(_ why: String) {
+        guard logged < 6 else { return }
+        logged += 1
+        var lines = ["HuaweiSMCPane layout (\(why)): self \(NSStringFromRect(frame))"]
+        var v = superview
+        var depth = 0
+        while let cur = v, depth < 12 {
+            lines.append("HuaweiSMCPane   ^ \(type(of: cur)) frame \(NSStringFromRect(cur.frame)) bounds \(NSStringFromRect(cur.bounds))")
+            v = cur.superview
+            depth += 1
+        }
+        if let w = window { lines.append("HuaweiSMCPane   window content \(NSStringFromRect(w.contentLayoutRect))") }
+        lines.forEach { NSLog("%@", $0) }
     }
 
     override func viewDidMoveToSuperview() {
@@ -42,6 +66,18 @@ final class PaneRootView: NSView {
         super.viewDidMoveToWindow()
         watchContainer()
         fit()
+        guard let w = window else { return }
+        NotificationCenter.default.addObserver(self, selector: #selector(containerChanged),
+                                               name: NSWindow.didResizeNotification, object: w)
+        // System Settings finishes laying out its window after the pane is
+        // added, so check again a few times.
+        for delay in [0.05, 0.3, 1.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.watchContainer()
+                self?.fit()
+                self?.logHierarchy("after \(delay) s")
+            }
+        }
     }
 
     override func layout() {
@@ -73,7 +109,7 @@ final class PaneRootView: NSView {
         }
         if host.frame != bounds { host.frame = bounds }
         // The outer scroll view now has nothing to scroll: hide its scroll bars.
-        if let sv = enclosingScrollView {
+        if let sv = c.enclosingScrollView {
             sv.hasHorizontalScroller = false
             sv.hasVerticalScroller = false
         }
