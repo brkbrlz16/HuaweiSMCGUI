@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.21"
+let HELPER_VERSION = "1.0.22"
 
 // MARK: - Event codes (must match the kext)
 
@@ -697,10 +697,9 @@ func keyboardLevelChanged(_ level: Int) {
     KeyboardHUD.shared.show(level: level)
 }
 
-/// White in Dark Mode, near-black in Light Mode, like the system indicator's text.
-let hudInk = NSColor(name: nil) { appearance in
-    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : NSColor(white: 0, alpha: 0.85)
-}
+/// White in both modes: the glass is dimmed in both, so dark text would
+/// disappear into it (the system indicator stays white in Light Mode too).
+let hudInk = NSColor.white
 
 final class LevelBar: NSView {
     var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
@@ -870,7 +869,7 @@ final class KeyboardHUD {
     }
 
     /// Dark layer over the glass's inside (black, alpha) per appearance.
-    static let defaultDim: [String: Double] = ["dark": 0.35, "light": 0.0]
+    static let defaultDim: [String: Double] = ["dark": 0.30, "light": 0.15]   // tuned with variant 11
     static func dim(_ mode: String) -> Double {
         (defaults.object(forKey: "kbdHUDDim-\(mode)") as? Double) ?? defaultDim[mode] ?? 0
     }
@@ -878,7 +877,10 @@ final class KeyboardHUD {
     func show(level: Int, hold: Double = 1.6) {
         let p = panel ?? makePanel()
         panel = p
-        if let v = defaults.object(forKey: "kbdHUDVariant") as? Int { setVariant(v); titleField.stringValue = "Keyboard Brightness" }
+        // Private glass variant 11 with Apple's dimming layer behind it matches
+        // the system indicator (found with hwsmc kbdhud explore); -1 = none.
+        let variant = (defaults.object(forKey: "kbdHUDVariant") as? Int) ?? 11
+        if variant >= 0 { setVariant(variant); titleField.stringValue = "Keyboard Brightness" }
         bar.fraction = CGFloat(min(max(level, 0), 2)) / 2
 
         // Follow the system appearance explicitly (the panel is drawn as active)
@@ -1011,10 +1013,10 @@ func usage() -> Never {
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
-           hwsmc kbdhud dim dark|light 0..0.6   dimming layer opacity (default dark 0.35, light 0)
+           hwsmc kbdhud dim dark|light 0..0.6   dimming layer opacity (default dark 0.30, light 0.15)
            hwsmc kbdhud dimpos under|over       dimming layer behind the glass (Apple's way) or on it
            hwsmc kbdhud explore [from] [to]     cycle the glass's private variants (default 0..23)
-           hwsmc kbdhud variant N|off           use variant N for the indicator
+           hwsmc kbdhud variant N|off|default   private glass variant (default 11, off = public glass)
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -1120,7 +1122,8 @@ case "kbdhud":
     case "variant":
         // hwsmc kbdhud variant N|off: use a private variant for the real indicator
         guard args.count == 4 else { usage() }
-        if args[3] == "off" { defaults.removeObject(forKey: "kbdHUDVariant") }
+        if args[3] == "off" { defaults.set(-1, forKey: "kbdHUDVariant") }
+        else if args[3] == "default" { defaults.removeObject(forKey: "kbdHUDVariant") }
         else if let v = Int(args[3]) { defaults.set(v, forKey: "kbdHUDVariant") } else { usage() }
         defaults.synchronize()
         print("Saved. The helper uses it from its next start; hwsmc kbdhud test shows it now.")
