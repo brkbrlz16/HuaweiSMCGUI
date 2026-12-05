@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.19"
+let HELPER_VERSION = "1.0.20"
 
 // MARK: - Event codes (must match the kext)
 
@@ -809,25 +809,34 @@ final class KeyboardHUD {
         let holder = NSView(frame: NSRect(origin: .zero, size: outer))   // transparent headroom
         let glassFrame = NSRect(x: margin, y: margin, width: size.width, height: size.height)
         if #available(macOS 26.0, *) {
-            // Real Liquid Glass at full strength (fading it loses the rim and
-            // the lensing). Clear glass is the see-through kind but reads milky
-            // on its own; the system indicator is dimmed in Dark Mode. So a
-            // translucent dark layer sits over the glass's inside, stopping
-            // short of the edge so the rim highlights and the refraction stay
-            // untouched. hwsmc kbdhud dim dark|light 0..0.6 tunes it.
+            // Apple's recipe for clear Liquid Glass (HIG, Materials; SwiftUI
+            // Glass.clear): the clear variant needs a dimming layer *behind* the
+            // glass, dark at 35% opacity over bright content; the glass then
+            // refracts the dimmed backdrop. The whole tree is layer-backed so
+            // the glass can see that layer (1.0.17's wasn't, so it had no
+            // effect). hwsmc kbdhud dim dark|light 0..0.6 tunes the opacity,
+            // hwsmc kbdhud dimpos under|over moves it (over = inside the rim,
+            // on top of the glass).
+            holder.wantsLayer = true
             let glass = NSGlassEffectView(frame: glassFrame)
             glass.style = defaults.string(forKey: "kbdHUDStyle") == "regular" ? .regular : .clear
             glass.cornerRadius = radius
             glassView = glass
-            let inset: CGFloat = 2
+            let over = defaults.string(forKey: "kbdHUDDimPos") == "over"
+            let inset: CGFloat = over ? 2 : 0
             let dim = NSView(frame: glassFrame.insetBy(dx: inset, dy: inset))
             dim.wantsLayer = true
             dim.layer?.cornerRadius = radius - inset
             dim.layer?.cornerCurve = .continuous
             dimView = dim
             content.frame = glassFrame
-            holder.addSubview(glass)
-            holder.addSubview(dim)
+            if over {
+                holder.addSubview(glass)
+                holder.addSubview(dim)
+            } else {
+                holder.addSubview(dim)
+                holder.addSubview(glass)
+            }
             holder.addSubview(content)
             p.contentView = holder
             p.forceActiveAppearance()
@@ -848,7 +857,7 @@ final class KeyboardHUD {
     }
 
     /// Dark layer over the glass's inside (black, alpha) per appearance.
-    static let defaultDim: [String: Double] = ["dark": 0.3, "light": 0.0]
+    static let defaultDim: [String: Double] = ["dark": 0.35, "light": 0.0]
     static func dim(_ mode: String) -> Double {
         (defaults.object(forKey: "kbdHUDDim-\(mode)") as? Double) ?? defaultDim[mode] ?? 0
     }
@@ -988,7 +997,8 @@ func usage() -> Never {
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
-           hwsmc kbdhud dim dark|light 0..0.6   darken the inside of the glass (default dark 0.3, light 0)
+           hwsmc kbdhud dim dark|light 0..0.6   dimming layer opacity (default dark 0.35, light 0)
+           hwsmc kbdhud dimpos under|over       dimming layer behind the glass (Apple's way) or on it
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -1045,6 +1055,12 @@ case "chargefull":
 case "kbdhud":
     guard args.count >= 3 else { usage() }
     switch args[2] {
+    case "dimpos":
+        guard args.count == 4, ["under", "over"].contains(args[3]) else { usage() }
+        defaults.set(args[3], forKey: "kbdHUDDimPos")
+        defaults.synchronize()
+        print("Dimming layer \(args[3]) the glass. Try it with: hwsmc kbdhud test")
+        exit(0)
     case "dim":
         // hwsmc kbdhud dim dark|light 0..0.6
         guard args.count == 5, ["dark", "light"].contains(args[3]), let a = Double(args[4]), (0...0.6).contains(a)
