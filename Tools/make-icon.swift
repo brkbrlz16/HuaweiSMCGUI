@@ -7,12 +7,12 @@
 //    Slate gray with a white symbol: the helper app's fallback icon (the
 //    installer swaps in this Mac's own MacBook Pro icon when it finds one) and
 //    the pane's Finder icon.
-// 2. build/Assets.xcassets -> actool -> Assets.car with an image set
-//    "SidebarIcon" in two appearances, like macOS 26's sidebar icons:
-//      light: white-to-light-gray tile, gray symbol, hairline edge
-//      dark:  dark gray tile, light symbol, hairline edge
-//    Images from an asset catalog follow the system appearance by themselves,
-//    so the sidebar icon switches with light and dark mode.
+// 2. build/Assets.xcassets -> actool -> Assets.car with the image set
+//    "SidebarIcon" used in the System Settings sidebar.
+//    1.0.5 had separate light and dark versions, but System Settings caches
+//    a third-party pane's icon in whichever mode it first drew it (and no
+//    cache reset tried brings it back), so since 1.0.6 both are the same
+//    neutral mid-gray tile, which sits between Apple's light and dark icons.
 
 import AppKit
 
@@ -28,14 +28,13 @@ let slate = Style(top: NSColor(srgbRed: 0.56, green: 0.58, blue: 0.62, alpha: 1)
                   bottom: NSColor(srgbRed: 0.36, green: 0.38, blue: 0.42, alpha: 1),
                   edge: NSColor(white: 1, alpha: 0.18),
                   symbol: .white)
-let light = Style(top: NSColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 1),
-                  bottom: NSColor(srgbRed: 0.90, green: 0.90, blue: 0.92, alpha: 1),
-                  edge: NSColor(white: 0, alpha: 0.16),
-                  symbol: NSColor(srgbRed: 0.43, green: 0.43, blue: 0.45, alpha: 1))
-let dark = Style(top: NSColor(srgbRed: 0.30, green: 0.30, blue: 0.32, alpha: 1),
-                 bottom: NSColor(srgbRed: 0.20, green: 0.20, blue: 0.22, alpha: 1),
-                 edge: NSColor(white: 1, alpha: 0.16),
-                 symbol: NSColor(srgbRed: 0.86, green: 0.86, blue: 0.88, alpha: 1))
+// Neutral: a little lighter than the slate icon, white symbol, soft edge
+let neutral = Style(top: NSColor(srgbRed: 0.64, green: 0.65, blue: 0.68, alpha: 1),
+                    bottom: NSColor(srgbRed: 0.47, green: 0.48, blue: 0.51, alpha: 1),
+                    edge: NSColor(white: 1, alpha: 0.20),
+                    symbol: .white)
+let light = neutral
+let dark = neutral
 
 func render(_ px: Int, _ style: Style) -> Data? {
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
@@ -87,7 +86,7 @@ let sizes: [(String, Int)] = [
     ("icon_256x256", 256), ("icon_256x256@2x", 512),
     ("icon_512x512", 512), ("icon_512x512@2x", 1024),
 ]
-for (name, px) in sizes { try write(render(px, slate), "\(iconsetDir)/\(name).png") }
+for (name, px) in sizes { try write(render(px, neutral), "\(iconsetDir)/\(name).png") }
 
 // 2. asset catalog with light and dark sidebar icon (64 pt, @1x and @2x)
 let setDir = "\(assetsDir)/SidebarIcon.imageset"
