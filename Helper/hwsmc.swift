@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.14"
+let HELPER_VERSION = "1.0.15"
 
 // MARK: - Event codes (must match the kext)
 
@@ -720,12 +720,32 @@ final class LevelBar: NSView {
     }
 }
 
+/// A borderless panel that AppKit draws as if it were the active window.
+/// Clear Liquid Glass is only clear in a window drawn as active; this one can
+/// never become key (it would take your keystrokes), so without this the glass
+/// falls back to plain frosting.
+final class HUDPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    func forceActiveAppearance() {
+        // private AppKit call (macOS 26); skipped if it ever disappears
+        let sel = NSSelectorFromString("_setForceMainAppearance:")
+        guard responds(to: sel), let imp = method(for: sel) else { return }
+        typealias SetBool = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(imp, to: SetBool.self)(self, sel, true)
+    }
+}
+
 final class KeyboardHUD {
     static let shared = KeyboardHUD()
     // the system volume indicator: 293 x 63 pt, corner radius about 25 pt
     private let size = NSSize(width: 293, height: 63)
     private let radius: CGFloat = 25
-    private var panel: NSPanel?
+    /// Liquid Glass bends what lies just outside its edge into its rim, but it
+    /// can only see as far as its own window: the window is this much larger
+    /// than the glass on every side (it ignores the mouse, so it costs nothing).
+    private let margin: CGFloat = 24
+    private var panel: HUDPanel?
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
 
@@ -754,9 +774,10 @@ final class KeyboardHUD {
         return v
     }
 
-    private func makePanel() -> NSPanel {
-        let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private func makePanel() -> HUDPanel {
+        let outer = NSSize(width: size.width + 2 * margin, height: size.height + 2 * margin)
+        let p = HUDPanel(contentRect: NSRect(origin: .zero, size: outer),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false                       // the system indicator has none
@@ -776,16 +797,19 @@ final class KeyboardHUD {
         content.addSubview(bar)
         content.addSubview(icon(off: false, x: size.width - 29))
 
+        let holder = NSView(frame: NSRect(origin: .zero, size: outer))   // transparent headroom
+        let glassFrame = NSRect(x: margin, y: margin, width: size.width, height: size.height)
         if #available(macOS 26.0, *) {
             // Real Liquid Glass: the system draws the lensing, the edge
-            // highlights and the tint from what's behind. "Clear" is the
-            // see-through variant the system indicators use; no rim or tint of
-            // our own on top, or it stops looking like glass.
-            let glass = NSGlassEffectView(frame: content.frame)
-            glass.style = .clear
+            // highlights and the tint from what's behind; nothing of ours on
+            // top. "hwsmc kbdhud style clear|regular" picks the variant.
+            let glass = NSGlassEffectView(frame: glassFrame)
+            glass.style = defaults.string(forKey: "kbdHUDStyle") == "regular" ? .regular : .clear
             glass.cornerRadius = radius
             glass.contentView = content
-            p.contentView = glass
+            holder.addSubview(glass)
+            p.contentView = holder
+            p.forceActiveAppearance()
         } else {
             let blur = NSVisualEffectView(frame: content.frame)
             blur.material = .hudWindow
@@ -795,7 +819,9 @@ final class KeyboardHUD {
             blur.layer?.cornerRadius = radius
             blur.layer?.masksToBounds = true
             blur.addSubview(content)
-            p.contentView = blur
+            blur.frame = glassFrame
+            holder.addSubview(blur)
+            p.contentView = holder
         }
         return p
     }
@@ -808,12 +834,13 @@ final class KeyboardHUD {
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
             let vf = screen.visibleFrame
-            p.setFrameOrigin(NSPoint(x: vf.maxX - size.width - 10, y: vf.maxY - size.height - 8))
+            p.setFrameOrigin(NSPoint(x: vf.maxX - size.width - 10 - margin, y: vf.maxY - size.height - 8 - margin))
         }
         hide?.cancel()
         if !p.isVisible {
             p.alphaValue = 0
             p.orderFrontRegardless()
+            p.forceActiveAppearance()
         }
         NSAnimationContext.runAnimationGroup { $0.duration = 0.15; p.animator().alphaValue = 1 }
         let work = DispatchWorkItem { [weak p] in
@@ -905,13 +932,14 @@ func status() {
     let svc = findService()
     guard svc != 0 else { print("HuaweiSMC kext not found"); exit(1) }
     defer { IOObjectRelease(svc) }
-    let keys = ["build", "globe-mode", "ssdt-hwsmc", "fkeymode-macos", "fnlock-desired", "fnlock-state",
+    let keys = ["build", "globe-mode", "fkeymode-macos", "fnlock-desired", "fnlock-state",
                 "fnlock-sync-applied", "globe-sent", "kbd-backlight-level", "kbd-backlight-timeout",
                 "mic-led", "charger-watts", "fan-left-rpm", "fan-right-rpm", "temperatures-c",
                 "events-total", "event-last", "events-micmute", "events-airplane", "events-huaweikey",
                 "events-slowcharger", "controls-applied",
-                "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier", "probe-raw-04", "mic-led-ec",
-                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied", "perf-mode", "fn-priority", "charge-limit-store", "helper-pid", "power", "fw-power-limits-w", "battery-details",
+                "wakes", "seconds-since-wake", "ec-direct", "ec-path", "ec-found-after-tries", "wake-notifier",
+                "charge-start-pct", "charge-stop-pct", "charge-control", "charge-reapplied",
+                "charge-to-full", "charge-to-full-status", "perf-mode", "fn-priority", "charge-limit-store", "helper-pid", "power", "fw-power-limits-w", "battery-details",
                 "smc-keys", "smc-handler", "smc-submitted", "smc-submit-ret", "acpi-calls"]
     for k in keys {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
@@ -927,6 +955,7 @@ func usage() -> Never {
            hwsmc chargelimit off|50..100
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
+           hwsmc kbdhud clear|regular glass style of the indicator (default clear)
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -983,6 +1012,11 @@ case "chargefull":
 case "kbdhud":
     guard args.count == 3 else { usage() }
     switch args[2] {
+    case "clear", "regular":
+        defaults.set(args[2], forKey: "kbdHUDStyle")
+        defaults.synchronize()
+        print("Glass style \(args[2]). The helper uses it from its next start (or try it now with: hwsmc kbdhud test).")
+        exit(0)
     case "on", "off":
         defaults.set(args[2] == "on", forKey: "kbdHUD")
         defaults.synchronize()
