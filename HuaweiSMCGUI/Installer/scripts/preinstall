@@ -1,0 +1,16 @@
+#!/bin/bash
+# HuaweiSMC installer: stop the running helper and remove files from the
+# older manual installs (per-user LaunchAgent, /usr/local/bin/hwsmc, test pane).
+
+CU=$(stat -f%Su /dev/console)
+if [ -n "$CU" ] && [ "$CU" != "root" ] && [ "$CU" != "loginwindow" ]; then
+    CUID=$(id -u "$CU")
+    UHOME=$(dscl . -read "/Users/$CU" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+    launchctl bootout "gui/$CUID/com.local.hwsmc" 2>/dev/null
+    if [ -n "$UHOME" ]; then
+        rm -f "$UHOME/Library/LaunchAgents/com.local.hwsmc.plist"
+        rm -rf "$UHOME/Library/PreferencePanes/HuaweiSMC.prefPane"
+    fi
+fi
+rm -f /usr/local/bin/hwsmc
+exit 0
