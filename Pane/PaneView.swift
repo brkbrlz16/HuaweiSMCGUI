@@ -13,6 +13,7 @@ struct PaneView: View {
     @State private var limitDraft: Double = 80
     @State private var confirmLimit = false
     @State private var showBatteryInfo = false
+    @State private var confirmUninstall = false
 
     init(model: PaneModel) {
         _model = ObservedObject(wrappedValue: model)
@@ -198,7 +199,24 @@ struct PaneView: View {
                 }
                 .disabled(!on)
             }
+            SettingsDivider()
+            SettingsRow(title: "Charge to Full Once", subtitle: fullChargeSubtitle) {
+                Button(model.fullCharging ? "Stop" : "Charge Now") {
+                    model.chargeToFull(!model.fullCharging)
+                }
+                .disabled(!model.fullCharging &&
+                          (!on || !model.onAC || model.customLimit >= 100 || !model.fullChargeSupported))
+            }
         }
+    }
+
+    private var fullChargeSubtitle: String {
+        if !model.fullChargeSupported { return "Needs HuaweiSMC kext 0.4.7 or later" }
+        if model.fullCharging { return "Charging to 100%. The limit turns back on when full or unplugged." }
+        if model.customLimit == 0 { return "Available when a custom limit is on" }
+        if model.customLimit >= 100 { return "The limit is already 100%" }
+        if !model.onAC { return "Connect to power to charge to full" }
+        return "Charges to 100%, then the limit turns back on"
     }
 
     private var chargingFooter: String {
@@ -276,9 +294,20 @@ struct PaneView: View {
 
     private let timeouts = [5, 10, 15, 30, 60, 300, 0]
 
+    private var backlightLevel: String {
+        switch model.k("kbd-backlight-level") {
+        case 0: return "Off"
+        case 1: return "Low"
+        case 2: return "High"
+        default: return "–"
+        }
+    }
+
     private var keyboardSection: some View {
         SettingsGroup(header: "Keyboard",
                       footer: "Keep Fn Key Priority on Functions for the macOS setting “Use F1, F2, etc. keys as standard function keys” to work as labelled. Press the Huawei key (F10) to open these settings.") {
+            SettingsRow("Keyboard Backlight", value: backlightLevel, subtitle: "Change it with F3")
+            SettingsDivider()
             SettingsRow(title: "Turn keyboard backlight off after inactivity") {
                 Picker("", selection: Binding(get: { model.backlightTimeout }, set: { model.setBacklightTimeout($0) })) {
                     ForEach(timeouts, id: \.self) { Text(Fmt.timeout($0)).tag($0) }
@@ -317,6 +346,18 @@ struct PaneView: View {
             SettingsRow("Kext", value: model.kextVersion)
             SettingsDivider()
             SettingsRow("Settings", value: PANE_VERSION)
+            SettingsDivider()
+            SettingsRow(title: "Uninstall HuaweiSMC",
+                        subtitle: "Removes the settings and helper. The kext stays in your EFI.") {
+                Button("Uninstall…") { confirmUninstall = true }
+                    .disabled(!model.helperRunning || !model.fullChargeSupported)
+            }
+        }
+        .alert("Uninstall HuaweiSMC?", isPresented: $confirmUninstall) {
+            Button("Uninstall", role: .destructive) { model.requestUninstall() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes the HuaweiSMC settings, the helper and the hwsmc command, and turns your custom charge limit off. You'll be asked for an administrator password, then System Settings quits.\n\nThe HuaweiSMC kext stays in your EFI folder. To remove it, delete it there and from your OpenCore config, then restart.")
         }
     }
 

@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.0.10"
+let PANE_VERSION = "1.0.11"
 
 final class PaneModel: NSObject, ObservableObject {
 
@@ -143,6 +143,9 @@ final class PaneModel: NSObject, ObservableObject {
 
     var customLimit: Int { k("charge-control") ?? 0 }
     var limitStore: String { kext?["charge-limit-store"] as? String ?? "" }
+    /// kext 0.4.7: "Charge to Full Now" (and requests to the helper)
+    var fullChargeSupported: Bool { kext?["charge-to-full"] != nil }
+    var fullCharging: Bool { k("charge-to-full") == 1 }
 
     var helperRunning: Bool {
         guard let pid = k("helper-pid"), pid > 0 else { return false }
@@ -171,6 +174,10 @@ final class PaneModel: NSObject, ObservableObject {
     func setFnHotkeys(_ hotkeys: Bool) { send("HWSMC-FnPriority", hotkeys ? 0 : 1); refreshSoon() }
     func setBacklightTimeout(_ s: Int) { send("HWSMC-KbdTimeout", s); refreshSoon() }
     func setChargeLimit(_ v: Int) { send("HWSMC-ChargeLimit", v); refreshSoon() }
+    func chargeToFull(_ on: Bool) { send("HWSMC-ChargeToFull", on ? 1 : 0); refreshSoon() }
+    /// The pane is sandboxed: the helper runs the uninstaller (it asks for an
+    /// administrator password and quits System Settings when it's done).
+    func requestUninstall() { send("HWSMC-HelperRequest", 1) }
 
     private func refreshSoon() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh(details: false) }

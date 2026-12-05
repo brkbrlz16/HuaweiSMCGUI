@@ -12,6 +12,7 @@
 //   hwsmc chargelimit off|50..100   kext-enforced charge limit (overrides macOS's while on)
 //   hwsmc perf on|off|status  Huawei performance mode (firmware: 54 W on AC, 45 W balanced)
 //   hwsmc mic               toggle mic mute (same as Fn+F7)
+//   hwsmc chargefull [cancel]  charge to 100% once, then the custom limit again (kext 0.4.7)
 //   hwsmc airplane          toggle airplane mode (same as Fn+F9)
 //
 // The daemon does not poll: it waits for kext messages and CoreAudio change events.
@@ -24,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.10"
+let HELPER_VERSION = "1.0.11"
 
 // MARK: - Event codes (must match the kext)
 
@@ -36,6 +37,10 @@ let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32  = 0x2A1
 let EV_PERF_REFUSED: UInt32 = 0x2A6
 let EV_CHARGELIMIT_CHANGED: UInt32 = 0xC001   // kext 0.4.3: limit changed (e.g. from System Settings)
+let EV_FULL_STARTED: UInt32 = 0xC002          // kext 0.4.7: charging to full once
+let EV_FULL_DONE: UInt32 = 0xC003             //   ...the battery is full, limit back on
+let EV_FULL_ENDED: UInt32 = 0xC004            //   ...unplugged or cancelled, limit back on
+let EV_REQ_UNINSTALL: UInt32 = 0xC101         // kext 0.4.7: the settings pane asks to uninstall
 // iokit_vendor_specific_msg(0x101); the kext also publishes it as "event-message-type"
 var eventMessageType: UInt32 = 0xE3FF_8101
 
@@ -196,16 +201,25 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        openSettingsPane()
+        if response.actionIdentifier == ACTION_CHARGE_FULL {
+            if !setProp("HWSMC-ChargeToFull", 1) { hlog("charge to full refused (kext older than 0.4.7, or no custom limit)") }
+        } else {
+            openSettingsPane()
+        }
         completionHandler()
     }
 }
 let notificationDelegate = NotificationDelegate()
+let CATEGORY_CHARGE_HOLD = "chargehold"
+let ACTION_CHARGE_FULL = "chargefull"
 
 func setupNotifications() {
     guard Bundle.main.bundleIdentifier != nil else { return }      // not running from the app bundle
     let center = UNUserNotificationCenter.current()
     center.delegate = notificationDelegate
+    let full = UNNotificationAction(identifier: ACTION_CHARGE_FULL, title: "Charge to Full Now", options: [])
+    center.setNotificationCategories([UNNotificationCategory(identifier: CATEGORY_CHARGE_HOLD, actions: [full],
+                                                             intentIdentifiers: [], options: [])])
     center.requestAuthorization(options: [.alert, .sound]) { granted, error in
         DispatchQueue.main.async {
             useNativeNotifications = granted
@@ -253,13 +267,15 @@ func symbolAttachment(_ name: String) -> UNNotificationAttachment? {
     }
 }
 
-func notify(_ title: String, _ text: String, subtitle: String? = nil, symbol: String? = nil, id: String? = nil) {
+func notify(_ title: String, _ text: String, subtitle: String? = nil, symbol: String? = nil, id: String? = nil,
+            category: String? = nil) {
     if useNativeNotifications {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = text
         if let sub = subtitle { content.subtitle = sub }
         content.threadIdentifier = id ?? "hwsmc"
+        if let c = category { content.categoryIdentifier = c }
         if let sym = symbol, let a = symbolAttachment(sym) { content.attachments = [a] }
         // Same id replaces the previous banner of that kind (e.g. mode on -> off)
         let req = UNNotificationRequest(identifier: id ?? UUID().uuidString, content: content, trigger: nil)
@@ -531,6 +547,22 @@ func handleEvent(_ code: UInt32) {
                symbol: "powerplug", id: "perf")
     case EV_CHARGELIMIT_CHANGED:
         syncChargeLimitFromKext()
+    case EV_FULL_STARTED:
+        sawCharging = false
+        let l = kextChargeLimit()
+        notify("Charging to Full", "Your battery will charge to 100% this time. The \(l)% limit turns back on when it's full or when you unplug.",
+               symbol: "battery.100percent.bolt", id: "chargefull")
+    case EV_FULL_DONE:
+        sawCharging = false
+        notify("Fully Charged", "Your battery is charged. The \(kextChargeLimit())% limit is back on.",
+               symbol: "battery.100percent", id: "chargefull")
+    case EV_FULL_ENDED:
+        sawCharging = false
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["chargefull"])
+    case EV_REQ_UNINSTALL:
+        runUninstaller()
+    case 0xC010...0xC012:
+        hlog("keyboard backlight \(["off", "low", "high"][Int(code - 0xC010)])")
     default: break
     }
 }
@@ -568,6 +600,79 @@ func kextChargeLimit() -> Int {
     return (getProp(svc, "charge-control") as? NSNumber)?.intValue ?? 0
 }
 
+func kextInt(_ key: String) -> Int? {
+    let svc = findService()
+    guard svc != 0 else { return nil }
+    defer { IOObjectRelease(svc) }
+    return (getProp(svc, key) as? NSNumber)?.intValue
+}
+
+// MARK: - Charging On Hold
+
+/// Like a MacBook holding its charge: when the battery has charged up to the
+/// custom limit (not when it was plugged in already there), say so once, with
+/// a "Charge to Full Now" button. Driven by macOS's power-source change
+/// notifications, no polling.
+var sawCharging = false
+var powerSource: CFRunLoopSource?
+
+func batteryIsCharging() -> Bool {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return false }
+    for ps in list {
+        if let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+           (d[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType {
+            return (d[kIOPSIsChargingKey] as? Bool) ?? false
+        }
+    }
+    return false
+}
+
+func checkChargeHold() {
+    let (pct, onAC) = powerInfo()
+    if !onAC { sawCharging = false; return }
+    if batteryIsCharging() { sawCharging = true; return }
+    guard sawCharging, let p = pct else { return }
+    let limit = kextChargeLimit()
+    guard limit >= 50, limit < 100, kextInt("charge-to-full") != 1,
+          p >= limit - 3, p <= limit + 3 else { return }
+    sawCharging = false
+    hlog("charging on hold at \(p)% (limit \(limit)%)")
+    notify("Charging On Hold", "Your battery is held at \(limit)% to extend its lifespan.",
+           symbol: "battery.75percent", id: "chargefull", category: CATEGORY_CHARGE_HOLD)
+}
+
+func watchChargeHold() {
+    let cb: IOPowerSourceCallbackType = { _ in checkChargeHold() }
+    guard let src = IOPSNotificationCreateRunLoopSource(cb, nil)?.takeRetainedValue() else {
+        hlog("could not watch power sources"); return
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+    powerSource = src
+    sawCharging = batteryIsCharging()
+}
+
+// MARK: - Uninstall (asked for by the settings pane)
+
+/// Runs uninstall.sh with an administrator password prompt. Started in its own
+/// session, so it isn't stopped when the uninstaller stops this helper.
+func runUninstaller() {
+    let script = "/Library/Application Support/HuaweiSMC/uninstall.sh"
+    guard FileManager.default.fileExists(atPath: script) else { hlog("uninstall: \(script) missing"); return }
+    let apple = "do shell script \"/bin/bash '\(script)' --limit-off\" with prompt \"HuaweiSMC wants to remove its settings and helper.\" with administrator privileges"
+    let argv = ["/usr/bin/osascript", "-e", apple]
+    var attr: posix_spawnattr_t?
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    posix_spawnattr_setflags(&attr, Int16(0x0400))            // POSIX_SPAWN_SETSID
+    var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
+    cargs.append(nil)
+    defer { cargs.forEach { free($0) } }
+    var pid: pid_t = 0
+    let r = posix_spawn(&pid, argv[0], nil, &attr, cargs, environ)
+    hlog(r == 0 ? "uninstall: asking for the administrator password (pid \(pid))" : "uninstall: could not start osascript (\(r))")
+}
+
 /// The kext (0.4.3) keeps the limit in NVRAM and applies it from boot. The
 /// helper keeps a copy as a fallback: if the kext came up without a limit but
 /// one was set, it is sent again here, at login.
@@ -600,6 +705,7 @@ func runDaemon() -> Never {
     setupNotifications()
     watchDefaultInputChanges()
     watchMic()
+    watchChargeHold()
     if !attachToKext() {
         // kext not up yet: retry every 5 s until it is (startup only)
         hlog("HuaweiSMC kext not found yet, retrying")
@@ -641,6 +747,8 @@ func usage() -> Never {
            hwsmc kbdtimeout 0|5|10|15|30|60|300
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
+           hwsmc chargefull [cancel]  charge to 100% once, then the limit again
+           hwsmc kbdlevel [ec] 0|1|2  experiment: set the keyboard backlight level
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -689,6 +797,22 @@ case "chargelimit":
         exit(0)
     }
     exit(1)
+case "chargefull":
+    let cancel = args.count == 3 && args[2] == "cancel"
+    guard args.count == 2 || cancel else { usage() }
+    if !cancel && kextChargeLimit() == 0 { print("No custom charge limit is on, so the battery already charges to full."); exit(1) }
+    exit(setProp("HWSMC-ChargeToFull", cancel ? 0 : 1) ? 0 : 1)
+case "kbdlevel":
+    // kext 0.4.7 experiment: through Huawei's SLIV (WMI), or straight into the EC with "ec"
+    let direct = args.count == 4 && args[2] == "ec"
+    guard args.count == 3 || direct, let lv = Int(args.last!), (0...2).contains(lv) else { usage() }
+    guard setProp("HWSMC-KbdLevel", direct ? 0x10 + lv : lv) else { exit(1) }
+    let svc = findService()
+    if svc != 0 {
+        print((getProp(svc, "kbd-level-test") as? String) ?? "no result (kext older than 0.4.7?)")
+        IOObjectRelease(svc)
+    }
+    exit(0)
 case "perf":
     guard args.count == 3 else { usage() }
     switch args[2] {
