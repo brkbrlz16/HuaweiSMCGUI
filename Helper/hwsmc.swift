@@ -24,7 +24,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0"
+let HELPER_VERSION = "1.0.1"
 
 // MARK: - Event codes (must match the kext)
 
@@ -110,17 +110,33 @@ func powerInfo() -> (pct: Int?, onAC: Bool) {
 
 let paneBundleID = "com.local.HuaweiSMC.prefpane"
 
-func paneInstalled() -> Bool {
+func panePath() -> String? {
     let fm = FileManager.default
-    return fm.fileExists(atPath: "/Library/PreferencePanes/HuaweiSMC.prefPane") ||
-           fm.fileExists(atPath: NSHomeDirectory() + "/Library/PreferencePanes/HuaweiSMC.prefPane")
+    for p in ["/Library/PreferencePanes/HuaweiSMC.prefPane",
+              NSHomeDirectory() + "/Library/PreferencePanes/HuaweiSMC.prefPane"] where fm.fileExists(atPath: p) {
+        return p
+    }
+    return nil
 }
 
 /// Opens the HuaweiSMC pane in System Settings. Returns false if it isn't installed.
+/// (The x-apple.systempreferences URL with the pane's bundle ID only opens System
+/// Settings for third-party panes; opening the installed pane file with System
+/// Settings goes straight to it, like `open -b com.apple.systempreferences <pane>`.)
 @discardableResult
 func openSettingsPane() -> Bool {
-    guard paneInstalled(), let url = URL(string: "x-apple.systempreferences:" + paneBundleID) else { return false }
-    return NSWorkspace.shared.open(url)
+    guard let path = panePath() else { return false }
+    let pane = URL(fileURLWithPath: path)
+    let ws = NSWorkspace.shared
+    guard let settings = ws.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") else {
+        return ws.open(pane)
+    }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    ws.open([pane], withApplicationAt: settings, configuration: config) { _, error in
+        if let e = error { hlog("opening the settings pane failed: \(e.localizedDescription)") }
+    }
+    return true
 }
 
 /// Huawei key (Fn+F10) without the settings pane: a one-shot status notification.

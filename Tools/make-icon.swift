@@ -22,8 +22,9 @@ func render(_ px: Int) -> Data? {
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let s = CGFloat(px)
 
-    // Rounded square, slightly inset like Apple's sidebar icons
-    let inset = s * 0.04
+    // Rounded square with the same margin as Apple's sidebar icons
+    // (1.0: 4% was a little larger than the others in the sidebar)
+    let inset = s * 0.10
     let rect = NSRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
     let radius = rect.width * 0.2237
     let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
