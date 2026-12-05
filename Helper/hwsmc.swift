@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.11"
+let HELPER_VERSION = "1.0.12"
 
 // MARK: - Event codes (must match the kext)
 
@@ -562,7 +562,12 @@ func handleEvent(_ code: UInt32) {
     case EV_REQ_UNINSTALL:
         runUninstaller()
     case 0xC010...0xC012:
-        hlog("keyboard backlight \(["off", "low", "high"][Int(code - 0xC010)])")
+        let level = Int(code - 0xC010)
+        hlog("keyboard backlight \(["off", "low", "high"][level])")
+        if defaults.object(forKey: "kbdHUD") as? Bool ?? true,
+           Date().timeIntervalSince(lastWake) > 5 {            // the EC may restore it after sleep
+            KeyboardHUD.shared.show(level: level)
+        }
     default: break
     }
 }
@@ -652,6 +657,111 @@ func watchChargeHold() {
     sawCharging = batteryIsCharging()
 }
 
+// MARK: - Keyboard brightness HUD
+
+/// F3 changes the backlight inside the EC; macOS never hears about it, so its
+/// own brightness indicator can't appear. This draws one in the same place
+/// and style (top right, Liquid Glass on macOS 26), with AppKit only.
+var lastWake = Date.distantPast
+
+final class LevelBar: NSView {
+    var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.height / 2
+        NSColor.labelColor.withAlphaComponent(0.15).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: r, yRadius: r).fill()
+        guard fraction > 0 else { return }
+        var f = bounds
+        f.size.width = max(bounds.height, bounds.width * fraction)
+        NSColor.labelColor.setFill()
+        NSBezierPath(roundedRect: f, xRadius: r, yRadius: r).fill()
+    }
+}
+
+final class KeyboardHUD {
+    static let shared = KeyboardHUD()
+    private let size = NSSize(width: 300, height: 66)
+    private var panel: NSPanel?
+    private let icon = NSImageView()
+    private let value = NSTextField(labelWithString: "")
+    private let bar = LevelBar()
+    private var hide: DispatchWorkItem?
+
+    private func makePanel() -> NSPanel {
+        let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .statusBar
+        p.ignoresMouseEvents = true
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        let content = NSView(frame: NSRect(origin: .zero, size: size))
+        icon.frame = NSRect(x: 18, y: 32, width: 22, height: 20)
+        icon.contentTintColor = .labelColor
+        let title = NSTextField(labelWithString: "Keyboard Brightness")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.frame = NSRect(x: 46, y: 33, width: 170, height: 17)
+        value.font = .systemFont(ofSize: 13)
+        value.textColor = .secondaryLabelColor
+        value.alignment = .right
+        value.frame = NSRect(x: 200, y: 33, width: 82, height: 17)
+        bar.frame = NSRect(x: 18, y: 15, width: size.width - 36, height: 6)
+        [icon, title, value, bar].forEach { content.addSubview($0) }
+
+        let corner = size.height / 2
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: content.frame)
+            glass.cornerRadius = corner
+            glass.contentView = content
+            p.contentView = glass
+        } else {
+            let blur = NSVisualEffectView(frame: content.frame)
+            blur.material = .hudWindow
+            blur.blendingMode = .behindWindow
+            blur.state = .active
+            blur.wantsLayer = true
+            blur.layer?.cornerRadius = corner
+            blur.layer?.masksToBounds = true
+            blur.addSubview(content)
+            p.contentView = blur
+        }
+        return p
+    }
+
+    func show(level: Int) {
+        let p = panel ?? makePanel()
+        panel = p
+        let symbol = level == 0 ? "light.min" : "light.max"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        icon.alphaValue = level == 0 ? 0.5 : 1
+        value.stringValue = ["Off", "Low", "High"][min(max(level, 0), 2)]
+        bar.fraction = CGFloat(level) / 2
+
+        // Top right of the screen with the menu bar, below it, like macOS 26's own
+        if let screen = NSScreen.screens.first {
+            let vf = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: vf.maxX - size.width - 10, y: vf.maxY - size.height - 8))
+        }
+        hide?.cancel()
+        if !p.isVisible {
+            p.alphaValue = 0
+            p.orderFrontRegardless()
+        }
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; p.animator().alphaValue = 1 }
+        let work = DispatchWorkItem { [weak p] in
+            guard let p else { return }
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; p.animator().alphaValue = 0 },
+                                                 completionHandler: { if p.alphaValue == 0 { p.orderOut(nil) } })
+        }
+        hide = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+    }
+}
+
 // MARK: - Uninstall (asked for by the settings pane)
 
 /// Runs uninstall.sh with an administrator password prompt. Started in its own
@@ -701,7 +811,11 @@ func runDaemon() -> Never {
     freopen(logDir + "/hwsmc.log", "a", stderr)
     hlog("hwsmc daemon \(HELPER_VERSION) starting")
     let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
+    // .accessory (not .prohibited): no Dock icon, never activates, but may show
+    // the keyboard brightness indicator window
+    app.setActivationPolicy(.accessory)
+    NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+                                                      object: nil, queue: .main) { _ in lastWake = Date() }
     setupNotifications()
     watchDefaultInputChanges()
     watchMic()
@@ -748,7 +862,7 @@ func usage() -> Never {
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
-           hwsmc kbdlevel [ec] 0|1|2  experiment: set the keyboard backlight level
+           hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -802,17 +916,25 @@ case "chargefull":
     guard args.count == 2 || cancel else { usage() }
     if !cancel && kextChargeLimit() == 0 { print("No custom charge limit is on, so the battery already charges to full."); exit(1) }
     exit(setProp("HWSMC-ChargeToFull", cancel ? 0 : 1) ? 0 : 1)
-case "kbdlevel":
-    // kext 0.4.7 experiment: through Huawei's SLIV (WMI), or straight into the EC with "ec"
-    let direct = args.count == 4 && args[2] == "ec"
-    guard args.count == 3 || direct, let lv = Int(args.last!), (0...2).contains(lv) else { usage() }
-    guard setProp("HWSMC-KbdLevel", direct ? 0x10 + lv : lv) else { exit(1) }
-    let svc = findService()
-    if svc != 0 {
-        print((getProp(svc, "kbd-level-test") as? String) ?? "no result (kext older than 0.4.7?)")
-        IOObjectRelease(svc)
+case "kbdhud":
+    guard args.count == 3 else { usage() }
+    switch args[2] {
+    case "on", "off":
+        defaults.set(args[2] == "on", forKey: "kbdHUD")
+        defaults.synchronize()
+        print("Keyboard brightness indicator \(args[2]). The helper reads this setting on each F3 press.")
+        exit(0)
+    case "test":
+        // shows the three levels in this process (the helper shows it on F3)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        for (i, lv) in [2, 1, 0].enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.0) { KeyboardHUD.shared.show(level: lv) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { exit(0) }
+        app.run()
+    default: usage()
     }
-    exit(0)
 case "perf":
     guard args.count == 3 else { usage() }
     switch args[2] {
