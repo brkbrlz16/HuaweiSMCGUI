@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.15"
+let HELPER_VERSION = "1.0.16"
 
 // MARK: - Event codes (must match the kext)
 
@@ -665,12 +665,19 @@ var kbdLevelBeforeTimeout = -1
 
 /// The EC also sets the level to 0 when the inactivity timeout turns the light
 /// off, and back when you type. Neither is an F3 press, so no indicator then.
+var kbdLastChange = Date.distantPast
+
 func keyboardLevelChanged(_ level: Int) {
     let before = kbdLastLevel
     kbdLastLevel = level
     _ = setProp("HWSMC-Refresh", 1)                 // current timeout, also with Diagnostics off
     let timeout = kextInt("kbd-backlight-timeout") ?? 0
-    let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    // F3 never reaches macOS as a key press, but every F3 press changes the
+    // level: the EC's idle time is the shorter of "since the last key macOS
+    // saw" and "since the last level change".
+    let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    let idle = min(sinceKey, Date().timeIntervalSince(kbdLastChange))
+    kbdLastChange = Date()
     if level == 0, timeout > 0, idle >= Double(timeout) - 2 {
         kbdTimedOut = true
         kbdLevelBeforeTimeout = before
@@ -746,6 +753,7 @@ final class KeyboardHUD {
     /// than the glass on every side (it ignores the mouse, so it costs nothing).
     private let margin: CGFloat = 24
     private var panel: HUDPanel?
+    private var glassView: NSView?
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
 
@@ -807,6 +815,7 @@ final class KeyboardHUD {
             glass.style = defaults.string(forKey: "kbdHUDStyle") == "regular" ? .regular : .clear
             glass.cornerRadius = radius
             glass.contentView = content
+            glassView = glass
             holder.addSubview(glass)
             p.contentView = holder
             p.forceActiveAppearance()
@@ -826,10 +835,26 @@ final class KeyboardHUD {
         return p
     }
 
+    /// The system indicator dims its clear glass in Dark Mode (it reads darker
+    /// than the wallpaper around it); clear glass on its own brightens it.
+    /// Tunable: hwsmc kbdhud tint dark|light 0..0.8 (black, alpha).
+    static let defaultTint: [String: Double] = ["dark": 0.3, "light": 0.0]
+    static func tint(_ mode: String) -> Double {
+        (defaults.object(forKey: "kbdHUDTint-\(mode)") as? Double) ?? defaultTint[mode] ?? 0
+    }
+
     func show(level: Int) {
         let p = panel ?? makePanel()
         panel = p
         bar.fraction = CGFloat(min(max(level, 0), 2)) / 2
+
+        // Follow the system appearance explicitly (the panel is drawn as active)
+        let dark = isDarkMode()
+        p.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
+            let a = KeyboardHUD.tint(dark ? "dark" : "light")
+            glass.tintColor = a > 0 ? NSColor(white: 0, alpha: CGFloat(a)) : nil
+        }
 
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
@@ -956,6 +981,7 @@ func usage() -> Never {
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
+           hwsmc kbdhud tint dark|light 0..0.8   darken the glass (default dark 0.3, light 0)
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -1010,8 +1036,16 @@ case "chargefull":
     if !cancel && kextChargeLimit() == 0 { print("No custom charge limit is on, so the battery already charges to full."); exit(1) }
     exit(setProp("HWSMC-ChargeToFull", cancel ? 0 : 1) ? 0 : 1)
 case "kbdhud":
-    guard args.count == 3 else { usage() }
+    guard args.count >= 3 else { usage() }
     switch args[2] {
+    case "tint":
+        // hwsmc kbdhud tint dark|light 0..0.8
+        guard args.count == 5, ["dark", "light"].contains(args[3]), let a = Double(args[4]), (0...0.8).contains(a)
+        else { usage() }
+        defaults.set(a, forKey: "kbdHUDTint-\(args[3])")
+        defaults.synchronize()
+        print("\(args[3].capitalized) Mode tint \(a). Try it with: hwsmc kbdhud test")
+        exit(0)
     case "clear", "regular":
         defaults.set(args[2], forKey: "kbdHUDStyle")
         defaults.synchronize()
