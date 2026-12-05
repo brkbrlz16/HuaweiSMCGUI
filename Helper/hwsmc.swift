@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.18"
+let HELPER_VERSION = "1.0.19"
 
 // MARK: - Event codes (must match the kext)
 
@@ -754,6 +754,7 @@ final class KeyboardHUD {
     private let margin: CGFloat = 24
     private var panel: HUDPanel?
     private var glassView: NSView?
+    private var dimView: NSView?
     private let bar = LevelBar()
     private var hide: DispatchWorkItem?
 
@@ -808,17 +809,25 @@ final class KeyboardHUD {
         let holder = NSView(frame: NSRect(origin: .zero, size: outer))   // transparent headroom
         let glassFrame = NSRect(x: margin, y: margin, width: size.width, height: size.height)
         if #available(macOS 26.0, *) {
-            // Real Liquid Glass: the system draws the lensing and the edge
-            // highlights. Regular glass reads right in Dark Mode but denser than
-            // the system indicator, and AppKit has no "amount" setting, so the
-            // glass is faded (alpha) while the text and bar sit on top of it at
-            // full strength. hwsmc kbdhud glass 0.3..1 tunes it.
+            // Real Liquid Glass at full strength (fading it loses the rim and
+            // the lensing). Clear glass is the see-through kind but reads milky
+            // on its own; the system indicator is dimmed in Dark Mode. So a
+            // translucent dark layer sits over the glass's inside, stopping
+            // short of the edge so the rim highlights and the refraction stay
+            // untouched. hwsmc kbdhud dim dark|light 0..0.6 tunes it.
             let glass = NSGlassEffectView(frame: glassFrame)
-            glass.style = defaults.string(forKey: "kbdHUDStyle") == "clear" ? .clear : .regular
+            glass.style = defaults.string(forKey: "kbdHUDStyle") == "regular" ? .regular : .clear
             glass.cornerRadius = radius
             glassView = glass
+            let inset: CGFloat = 2
+            let dim = NSView(frame: glassFrame.insetBy(dx: inset, dy: inset))
+            dim.wantsLayer = true
+            dim.layer?.cornerRadius = radius - inset
+            dim.layer?.cornerCurve = .continuous
+            dimView = dim
             content.frame = glassFrame
             holder.addSubview(glass)
+            holder.addSubview(dim)
             holder.addSubview(content)
             p.contentView = holder
             p.forceActiveAppearance()
@@ -838,9 +847,10 @@ final class KeyboardHUD {
         return p
     }
 
-    /// How much of the glass shows (its alpha): 1 = full regular glass.
-    static func glassAmount() -> Double {
-        (defaults.object(forKey: "kbdHUDGlass") as? Double) ?? 0.7
+    /// Dark layer over the glass's inside (black, alpha) per appearance.
+    static let defaultDim: [String: Double] = ["dark": 0.3, "light": 0.0]
+    static func dim(_ mode: String) -> Double {
+        (defaults.object(forKey: "kbdHUDDim-\(mode)") as? Double) ?? defaultDim[mode] ?? 0
     }
 
     func show(level: Int) {
@@ -851,7 +861,7 @@ final class KeyboardHUD {
         // Follow the system appearance explicitly (the panel is drawn as active)
         let dark = isDarkMode()
         p.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        glassView?.alphaValue = CGFloat(KeyboardHUD.glassAmount())
+        dimView?.layer?.backgroundColor = NSColor(white: 0, alpha: CGFloat(KeyboardHUD.dim(dark ? "dark" : "light"))).cgColor
 
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
@@ -977,8 +987,8 @@ func usage() -> Never {
            hwsmc chargelimit off|50..100
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
-           hwsmc kbdhud regular|clear glass style of the indicator (default regular)
-           hwsmc kbdhud glass 0.3..1  how much glass shows, lower = more see-through (default 0.7)
+           hwsmc kbdhud clear|regular glass style of the indicator (default clear)
+           hwsmc kbdhud dim dark|light 0..0.6   darken the inside of the glass (default dark 0.3, light 0)
            hwsmc perf on|off|status
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
@@ -1035,12 +1045,13 @@ case "chargefull":
 case "kbdhud":
     guard args.count >= 3 else { usage() }
     switch args[2] {
-    case "glass":
-        // hwsmc kbdhud glass 0.3..1
-        guard args.count == 4, let a = Double(args[3]), (0.3...1).contains(a) else { usage() }
-        defaults.set(a, forKey: "kbdHUDGlass")
+    case "dim":
+        // hwsmc kbdhud dim dark|light 0..0.6
+        guard args.count == 5, ["dark", "light"].contains(args[3]), let a = Double(args[4]), (0...0.6).contains(a)
+        else { usage() }
+        defaults.set(a, forKey: "kbdHUDDim-\(args[3])")
         defaults.synchronize()
-        print("Glass amount \(a). Try it with: hwsmc kbdhud test")
+        print("\(args[3].capitalized) Mode dimming \(a). Try it with: hwsmc kbdhud test")
         exit(0)
     case "clear", "regular":
         defaults.set(args[2], forKey: "kbdHUDStyle")
