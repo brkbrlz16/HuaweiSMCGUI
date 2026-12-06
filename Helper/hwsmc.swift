@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.22"
+let HELPER_VERSION = "1.0.23"
 
 // MARK: - Event codes (must match the kext)
 
@@ -385,7 +385,11 @@ func toggleMic() {
         }
     }
     updateMicLED()
-    if micIsMuted() {
+    let muted = micIsMuted()
+    if isDaemon {
+        HUD.shared.showStatus(symbol: muted ? "mic.slash.fill" : "mic.fill", title: "Microphone",
+                              state: muted ? "Muted" : "Unmuted")
+    } else if muted {       // hwsmc mic from Terminal: the process ends before a HUD could show
         notify("Microphone Muted", "Apps can't hear you until you press the mute key again.",
                symbol: "mic.slash.fill", id: "mic")
     } else {
@@ -459,7 +463,8 @@ func toggleAirplane() {
         do { try wifi?.setPower(false) } catch { hlog("Wi-Fi off failed: \(error)") }
         btSet?(0)
         hlog("airplane ON (Wi-Fi was \(wifiOn), Bluetooth was \(btOn))")
-        notify("Airplane Mode On", "Wi-Fi and Bluetooth are off.", symbol: "airplane", id: "airplane")
+        if isDaemon { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "On") }
+        else { notify("Airplane Mode On", "Wi-Fi and Bluetooth are off.", symbol: "airplane", id: "airplane") }
     } else {
         var w = defaults.bool(forKey: "savedWifi")
         var b = defaults.bool(forKey: "savedBT")
@@ -468,7 +473,8 @@ func toggleAirplane() {
         if w { do { try wifi?.setPower(true) } catch { hlog("Wi-Fi on failed: \(error)") } }
         if b { btSet?(1) }
         hlog("airplane OFF (restored Wi-Fi \(w), Bluetooth \(b))")
-        notify("Airplane Mode Off", "Wi-Fi and Bluetooth are restored.", symbol: "wifi", id: "airplane")
+        if isDaemon { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "Off", dimmedIcon: true) }
+        else { notify("Airplane Mode Off", "Wi-Fi and Bluetooth are restored.", symbol: "wifi", id: "airplane") }
     }
 }
 
@@ -493,6 +499,13 @@ func isRepeat(_ code: UInt32) -> Bool {
 }
 
 var perfRevertedAt: Date?
+
+/// Performance mode changes show as a HUD, except while System Settings is in
+/// front: then the change came from the pane, whose switch already shows it.
+func showPerfStatus(symbol: String, state: String, dimmedIcon: Bool = false) {
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" { return }
+    HUD.shared.showStatus(symbol: symbol, title: "Performance Mode", state: state, dimmedIcon: dimmedIcon)
+}
 
 func handleEvent(_ code: UInt32) {
     hlog(String(format: "event 0x%x", code))
@@ -531,20 +544,16 @@ func handleEvent(_ code: UInt32) {
             hlog("  battery \(pct)%: below \(PERF_MIN_BATTERY)%, switching back to balanced")
             perfRevertedAt = Date()
             setProp("HWSMC-Perf", 0)
-            notify("Battery Too Low for Performance Mode", "Performance mode needs at least \(PERF_MIN_BATTERY)% battery.",
-                   symbol: "battery.25percent", id: "perf")
+            showPerfStatus(symbol: "battery.25percent", state: "Needs at least \(PERF_MIN_BATTERY)% battery")
             return
         }
-        notify("Performance Mode On", "Your Mac can use up to 54 W while plugged in. The fans may run louder.",
-               symbol: "gauge.with.dots.needle.67percent", id: "perf")
+        showPerfStatus(symbol: "gauge.with.dots.needle.67percent", state: "On")
     case EV_PERF_OFF:
         // Silent when it's our own revert from the battery rule.
         if let t = perfRevertedAt, Date().timeIntervalSince(t) < 5 { perfRevertedAt = nil; return }
-        notify("Performance Mode Off", "Your Mac is back to balanced power (up to 45 W).",
-               symbol: "gauge.with.dots.needle.33percent", id: "perf")
+        showPerfStatus(symbol: "gauge.with.dots.needle.33percent", state: "Off", dimmedIcon: true)
     case EV_PERF_REFUSED:
-        notify("Connect to Power", "Performance mode is available only while your Mac is plugged in.",
-               symbol: "powerplug", id: "perf")
+        showPerfStatus(symbol: "powerplug", state: "Connect to power to turn on")
     case EV_CHARGELIMIT_CHANGED:
         syncChargeLimitFromKext()
     case EV_FULL_STARTED:
@@ -716,9 +725,9 @@ final class LevelBar: NSView {
             hudInk.setFill()
             NSBezierPath(roundedRect: f, xRadius: r, yRadius: r).fill()
         }
-        // step dots under the bar, like the volume indicator's
-        hudInk.withAlphaComponent(0.14).setFill()
-        let d: CGFloat = 2
+        // one dot per level (off, low, high) under the bar, like the volume indicator's steps
+        hudInk.withAlphaComponent(0.35).setFill()
+        let d: CGFloat = 2.5
         for i in 0..<steps {
             let x = (bar.width - d) * CGFloat(i) / CGFloat(max(steps - 1, 1))
             NSBezierPath(ovalIn: NSRect(x: x, y: 0, width: d, height: d)).fill()
@@ -742,8 +751,12 @@ final class HUDPanel: NSPanel {
     }
 }
 
-final class KeyboardHUD {
-    static let shared = KeyboardHUD()
+/// The on-screen indicator, in the place and style of macOS 26's own (top
+/// right, Liquid Glass): a slider for the keyboard backlight (F3), or an icon
+/// with a title and a state for mic mute (F7), airplane mode (F9) and
+/// performance mode (Fn+P). Both use the same tuned glass.
+final class HUD {
+    static let shared = HUD()
     // the system volume indicator: 293 x 63 pt, corner radius about 25 pt
     private let size = NSSize(width: 293, height: 63)
     private let radius: CGFloat = 25
@@ -751,9 +764,23 @@ final class KeyboardHUD {
     /// can only see as far as its own window: the window is this much larger
     /// than the glass on every side (it ignores the mouse, so it costs nothing).
     private let margin: CGFloat = 24
+    /// How long it stays before fading (about the system indicator's time)
+    static let holdSeconds = 4.0
     private var panel: HUDPanel?
     private var glassView: NSView?
+    private var dimView: NSView?
+    private var hide: DispatchWorkItem?
+
+    // slider layout
+    private let sliderGroup = NSView()
     let titleField = NSTextField(labelWithString: "Keyboard Brightness")
+    private let bar = LevelBar()
+    // status layout
+    private let statusGroup = NSView()
+    private let statusIcon = NSImageView()
+    private let statusTitle = NSTextField(labelWithString: "")
+    private let statusState = NSTextField(labelWithString: "")
+
     /// Explorer only: the glass's private "variant" (AppKit has more glass
     /// recipes than the two public styles; the system indicators use one of them).
     func setVariant(_ v: Int?) {
@@ -766,23 +793,32 @@ final class KeyboardHUD {
         unsafeBitCast(imp, to: SetInt.self)(glass, sel, v)
         titleField.stringValue = "Glass variant \(v)"
     }
-    private var dimView: NSView?
-    private let bar = LevelBar()
-    private var hide: DispatchWorkItem?
 
-    /// Right: the keyboard "brightness up" glyph. Left: the same glyph without
-    /// its rays, i.e. the light switched off (SF Symbols has no "light.off").
-    private func icon(off: Bool, x: CGFloat) -> NSImageView {
-        let v = NSImageView(frame: NSRect(x: x, y: 16, width: 18, height: 16))
-        let cfg = NSImage.SymbolConfiguration(pointSize: off ? 11 : 12, weight: .semibold)
+    /// Slider ends. Right: the keyboard light glyph, bold ("high"). Left: the
+    /// same glyph struck through ("off"), drawn here: SF Symbols has no light-off.
+    private func sliderIcon(off: Bool, x: CGFloat) -> NSImageView {
+        let v = NSImageView(frame: NSRect(x: x, y: 15, width: 20, height: 18))
+        let cfg = NSImage.SymbolConfiguration(pointSize: off ? 11 : 13, weight: off ? .semibold : .bold)
         guard let full = NSImage(systemSymbolName: "light.max", accessibilityDescription: nil)?
                 .withSymbolConfiguration(cfg) else { return v }
         if off {
-            let lineW = (full.size.width * 0.5).rounded()
-            let img = NSImage(size: full.size, flipped: false) { rect in
-                let line = NSRect(x: (rect.width - lineW) / 2, y: rect.height * 0.08, width: lineW, height: 1.8)
-                NSColor.black.setFill()
-                NSBezierPath(roundedRect: line, xRadius: 0.9, yRadius: 0.9).fill()
+            let sz = NSSize(width: full.size.width, height: max(full.size.height, full.size.width * 0.8))
+            let img = NSImage(size: sz, flipped: false) { rect in
+                let glyph = NSRect(x: 0, y: (rect.height - full.size.height) / 2,
+                                   width: full.size.width, height: full.size.height)
+                full.draw(in: glyph)
+                guard let ctx = NSGraphicsContext.current else { return true }
+                let slash = NSBezierPath()
+                slash.move(to: NSPoint(x: rect.minX + 1.5, y: rect.maxY - 1.5))
+                slash.line(to: NSPoint(x: rect.maxX - 1.5, y: rect.minY + 1.5))
+                slash.lineCapStyle = .round
+                ctx.compositingOperation = .clear          // gap around the slash, as SF Symbols draw it
+                slash.lineWidth = 4.4
+                slash.stroke()
+                ctx.compositingOperation = .sourceOver
+                NSColor.black.setStroke()
+                slash.lineWidth = 1.7
+                slash.stroke()
                 return true
             }
             img.isTemplate = true
@@ -791,6 +827,7 @@ final class KeyboardHUD {
             v.image = full
         }
         v.imageAlignment = .alignCenter
+        v.imageScaling = .scaleProportionallyDown
         v.contentTintColor = hudInk
         return v
     }
@@ -808,27 +845,41 @@ final class KeyboardHUD {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         let content = NSView(frame: NSRect(origin: .zero, size: size))
-        let title = titleField
-        title.font = .systemFont(ofSize: 12, weight: .semibold)
-        title.textColor = hudInk
-        title.frame = NSRect(x: 16, y: 37, width: size.width - 32, height: 16)
-        bar.frame = NSRect(x: 31, y: 14, width: size.width - 62, height: 12)
-        content.addSubview(title)
-        content.addSubview(icon(off: true, x: 11))
-        content.addSubview(bar)
-        content.addSubview(icon(off: false, x: size.width - 29))
+
+        // slider: title, off icon, bar, high icon
+        sliderGroup.frame = content.bounds
+        titleField.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleField.textColor = hudInk
+        titleField.frame = NSRect(x: 16, y: 37, width: size.width - 32, height: 16)
+        bar.frame = NSRect(x: 33, y: 13, width: size.width - 66, height: 13)
+        sliderGroup.addSubview(titleField)
+        sliderGroup.addSubview(sliderIcon(off: true, x: 9))
+        sliderGroup.addSubview(bar)
+        sliderGroup.addSubview(sliderIcon(off: false, x: size.width - 29))
+        content.addSubview(sliderGroup)
+
+        // status: icon, title, state
+        statusGroup.frame = content.bounds
+        statusIcon.frame = NSRect(x: 16, y: 14, width: 34, height: 34)
+        statusIcon.imageAlignment = .alignCenter
+        statusIcon.contentTintColor = hudInk
+        statusTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        statusTitle.textColor = hudInk
+        statusTitle.frame = NSRect(x: 60, y: 33, width: size.width - 76, height: 16)
+        statusState.font = .systemFont(ofSize: 12)
+        statusState.textColor = hudInk.withAlphaComponent(0.75)
+        statusState.frame = NSRect(x: 60, y: 15, width: size.width - 76, height: 16)
+        statusState.lineBreakMode = .byTruncatingTail
+        [statusIcon, statusTitle, statusState].forEach { statusGroup.addSubview($0) }
+        content.addSubview(statusGroup)
 
         let holder = NSView(frame: NSRect(origin: .zero, size: outer))   // transparent headroom
         let glassFrame = NSRect(x: margin, y: margin, width: size.width, height: size.height)
         if #available(macOS 26.0, *) {
             // Apple's recipe for clear Liquid Glass (HIG, Materials; SwiftUI
-            // Glass.clear): the clear variant needs a dimming layer *behind* the
-            // glass, dark at 35% opacity over bright content; the glass then
-            // refracts the dimmed backdrop. The whole tree is layer-backed so
-            // the glass can see that layer (1.0.17's wasn't, so it had no
-            // effect). hwsmc kbdhud dim dark|light 0..0.6 tunes the opacity,
-            // hwsmc kbdhud dimpos under|over moves it (over = inside the rim,
-            // on top of the glass).
+            // Glass.clear): a dimming layer *behind* the glass. With the private
+            // glass variant 11 and the dimming tuned per appearance it matches
+            // the system indicator. Tunable: hwsmc kbdhud dim|dimpos|variant.
             holder.wantsLayer = true
             let glass = NSGlassEffectView(frame: glassFrame)
             glass.style = defaults.string(forKey: "kbdHUDStyle") == "regular" ? .regular : .clear
@@ -868,26 +919,50 @@ final class KeyboardHUD {
         return p
     }
 
-    /// Dark layer over the glass's inside (black, alpha) per appearance.
+    /// Dimming behind the glass (black, alpha) per appearance.
     static let defaultDim: [String: Double] = ["dark": 0.30, "light": 0.15]   // tuned with variant 11
     static func dim(_ mode: String) -> Double {
         (defaults.object(forKey: "kbdHUDDim-\(mode)") as? Double) ?? defaultDim[mode] ?? 0
     }
 
-    func show(level: Int, hold: Double = 1.6) {
+    /// Keyboard backlight: slider with three levels.
+    func show(level: Int, hold: Double = HUD.holdSeconds) {
+        let p = prepare()
+        sliderGroup.isHidden = false
+        statusGroup.isHidden = true
+        bar.fraction = CGFloat(min(max(level, 0), 2)) / 2
+        present(p, hold: hold)
+    }
+
+    /// A key that switches something on or off.
+    func showStatus(symbol: String, title: String, state: String, dimmedIcon: Bool = false,
+                    hold: Double = HUD.holdSeconds) {
+        let p = prepare()
+        sliderGroup.isHidden = true
+        statusGroup.isHidden = false
+        let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+        statusIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        statusIcon.alphaValue = dimmedIcon ? 0.55 : 1
+        statusTitle.stringValue = title
+        statusState.stringValue = state
+        present(p, hold: hold)
+    }
+
+    private func prepare() -> HUDPanel {
         let p = panel ?? makePanel()
         panel = p
         // Private glass variant 11 with Apple's dimming layer behind it matches
         // the system indicator (found with hwsmc kbdhud explore); -1 = none.
         let variant = (defaults.object(forKey: "kbdHUDVariant") as? Int) ?? 11
         if variant >= 0 { setVariant(variant); titleField.stringValue = "Keyboard Brightness" }
-        bar.fraction = CGFloat(min(max(level, 0), 2)) / 2
-
         // Follow the system appearance explicitly (the panel is drawn as active)
         let dark = isDarkMode()
         p.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        dimView?.layer?.backgroundColor = NSColor(white: 0, alpha: CGFloat(KeyboardHUD.dim(dark ? "dark" : "light"))).cgColor
+        dimView?.layer?.backgroundColor = NSColor(white: 0, alpha: CGFloat(HUD.dim(dark ? "dark" : "light"))).cgColor
+        return p
+    }
 
+    private func present(_ p: HUDPanel, hold: Double) {
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
             let vf = screen.visibleFrame
@@ -909,6 +984,7 @@ final class KeyboardHUD {
         DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
     }
 }
+typealias KeyboardHUD = HUD
 
 // MARK: - Uninstall (asked for by the settings pane)
 
@@ -952,7 +1028,10 @@ func syncChargeLimitFromKext() {
     hlog("charge limit is now \(v == 0 ? "off" : "\(v)%")")
 }
 
+var isDaemon = false
+
 func runDaemon() -> Never {
+    isDaemon = true
     // The LaunchAgent is shared by all users, so the log path is set here.
     let logDir = NSHomeDirectory() + "/Library/Logs"
     try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
@@ -1132,10 +1211,18 @@ case "kbdhud":
         // shows the three levels in this process (the helper shows it on F3)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        for (i, lv) in [2, 1, 0].enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.0) { KeyboardHUD.shared.show(level: lv) }
+        // the three backlight levels, then the three key indicators
+        let steps: [() -> Void] = [
+            { HUD.shared.show(level: 2, hold: 1.4) }, { HUD.shared.show(level: 1, hold: 1.4) },
+            { HUD.shared.show(level: 0, hold: 1.4) },
+            { HUD.shared.showStatus(symbol: "mic.slash.fill", title: "Microphone", state: "Muted", hold: 1.4) },
+            { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "On", hold: 1.4) },
+            { HUD.shared.showStatus(symbol: "gauge.with.dots.needle.67percent", title: "Performance Mode", state: "On") }
+        ]
+        for (i, step) in steps.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.5, execute: step)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { exit(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(steps.count - 1) * 1.5 + HUD.holdSeconds + 0.5) { exit(0) }
         app.run()
     default: usage()
     }
