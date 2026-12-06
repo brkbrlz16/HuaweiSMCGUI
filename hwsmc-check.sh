@@ -211,11 +211,11 @@ if [ "$M1" != "$M0" ]; then
     sleep 1; snap; MUTE1=$(printf '%s\n' "$S" | sed -n 's/^mic muted (macOS): //p')
     [ "$MUTE1" != "$MUTE0" ] && pass "mic mute toggled ($MUTE0 → $MUTE1), LED value $(val mic-led)" || fail "key seen but macOS mute didn't change"
     ask_yn "Did the F7 LED change?" && pass "mic LED follows" || fail "mic LED didn't follow"
-    ask_yn "Did a 'Microphone Muted' notification appear (crossed-out mic icon)?" && pass "mute notification" || fail "no mute notification"
+    ask_yn "Did the on-screen indicator (top right) show 'Microphone — Muted' with a crossed-out mic?" && pass "mute indicator" || fail "no mute indicator"
     say "  press it again to unmute…"; wait_change events-micmute "$M1" 15 >/dev/null
     sleep 1; snap; MUTE2=$(printf '%s\n' "$S" | sed -n 's/^mic muted (macOS): //p')
     [ "$MUTE2" = "$MUTE0" ] && pass "mic back as it was ($MUTE2)" || fail "mic didn't switch back (now $MUTE2)"
-    ask_yn "Did it change to 'Microphone Unmuted' (mic icon)?" && pass "unmute notification" || fail "no unmute notification"
+    ask_yn "Did the indicator show 'Microphone — Unmuted'?" && pass "unmute indicator" || fail "no unmute indicator"
     check_helper "mic mute"
 else
     fail "F7 not seen within 15 s"
@@ -232,12 +232,12 @@ if [ "$A1" != "$A0" ]; then
     sleep 3
     check_helper "airplane mode on"
     [ "$(wifi_power)" = "Off" ] && pass "Wi-Fi is off" || fail "Wi-Fi still $(wifi_power)"
-    ask_yn "Did Bluetooth turn off, with an 'Airplane Mode On' notification?" && pass "Bluetooth off, notification shown" || fail "Bluetooth/notification problem"
+    ask_yn "Did Bluetooth turn off, with the indicator showing 'Airplane Mode — On'?" && pass "Bluetooth off, indicator shown" || fail "Bluetooth/indicator problem"
     say "  press it again to turn them back on…"; wait_change events-airplane "$A1" 15 >/dev/null
     sleep 5
     check_helper "airplane mode off"
     [ "$(wifi_power)" = "${WIFI0:-On}" ] && pass "Wi-Fi back to ${WIFI0:-On}" || fail "Wi-Fi is $(wifi_power), was ${WIFI0:-On}"
-    ask_yn "Is Bluetooth back on, with an 'Airplane Mode Off' notification?" && pass "Bluetooth restored" || fail "Bluetooth not restored"
+    ask_yn "Is Bluetooth back on, with the indicator showing 'Airplane Mode — Off'?" && pass "Bluetooth restored" || fail "Bluetooth not restored"
 else
     fail "F9 not seen within 15 s"
 fi
@@ -268,7 +268,7 @@ if [ $ONAC = 1 ] && [ "${PCT:-0}" -ge 20 ] 2>/dev/null; then
     pause "Come back to Terminal, then press Fn+P once"
     sleep 3; snap; P1=$(val perf-mode)
     [ "$P1" != "$P0" ] && pass "performance mode toggled ($P0 → $P1)" || fail "performance mode didn't change"
-    ask_yn "Did exactly one 'Performance Mode' notification appear (and did the pane's switch follow)?" && pass "one notification, pane follows" || fail "notification/pane problem"
+    ask_yn "Did the indicator show 'Performance Mode — On' once (and did the pane's switch follow)?" && pass "indicator shown, pane follows" || fail "indicator/pane problem"
     pause "Press Fn+P again to switch back"
     sleep 3; snap; [ "$(val perf-mode)" = "$P0" ] && pass "back to the previous mode" || warn "performance mode is now $(val perf-mode)"
     check_helper "performance mode"
