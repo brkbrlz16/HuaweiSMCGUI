@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.0.23"
+let PANE_VERSION = "1.0.24"
 
 final class PaneModel: NSObject, ObservableObject {
 
@@ -145,6 +145,9 @@ final class PaneModel: NSObject, ObservableObject {
     var limitStore: String { kext?["charge-limit-store"] as? String ?? "" }
     /// kext 0.4.7: "Charge to Full Now" (and requests to the helper)
     var fullChargeSupported: Bool { kext?["charge-to-full"] != nil }
+    /// kext 0.4.9: the helper's "show on-screen indicators" setting
+    var hudSupported: Bool { kext?["hud-enabled"] != nil }
+    var hudEnabled: Bool { k("hud-enabled") != 0 }
     var fullCharging: Bool { k("charge-to-full") == 1 }
 
     var helperRunning: Bool {
@@ -172,6 +175,7 @@ final class PaneModel: NSObject, ObservableObject {
 
     func setPerf(_ on: Bool) { send("HWSMC-Perf", on ? 1 : 0); refreshSoon() }
     func setFnHotkeys(_ hotkeys: Bool) { send("HWSMC-FnPriority", hotkeys ? 0 : 1); refreshSoon() }
+    func setHUD(_ on: Bool) { send("HWSMC-HUD", on ? 1 : 0); refreshSoon() }
     func setBacklightTimeout(_ s: Int) { send("HWSMC-KbdTimeout", s); refreshSoon() }
     func setChargeLimit(_ v: Int) { send("HWSMC-ChargeLimit", v); refreshSoon() }
     func chargeToFull(_ on: Bool) { send("HWSMC-ChargeToFull", on ? 1 : 0); refreshSoon() }

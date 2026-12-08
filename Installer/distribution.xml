@@ -19,5 +19,5 @@
     <choice id="com.local.HuaweiSMCGUI" visible="false">
         <pkg-ref id="com.local.HuaweiSMCGUI"/>
     </choice>
-    <pkg-ref id="com.local.HuaweiSMCGUI" version="1.0.23" onConclusion="none">HuaweiSMCGUI-component.pkg</pkg-ref>
+    <pkg-ref id="com.local.HuaweiSMCGUI" version="1.0.24" onConclusion="none">HuaweiSMCGUI-component.pkg</pkg-ref>
 </installer-gui-script>

@@ -1,12 +1,13 @@
-// Renders the HuaweiSMC icons from Apple's SF Symbol "laptopcomputer", in the
-// style of System Settings' own sidebar icons. Run on macOS (the GitHub runner):
+// Renders the HuaweiSMC icon: an original drawing (an open laptop with a gauge
+// on its screen) on a neutral tile, in the style of System Settings' own
+// sidebar icons. No SF Symbols: Apple's terms don't allow them in app icons.
+// Run on macOS (the GitHub runner):
 //
 //   swift Tools/make-icon.swift build/HuaweiSMC.iconset build/Assets.xcassets
 //
 // 1. build/HuaweiSMC.iconset -> iconutil -> HuaweiSMC.icns
-//    Slate gray with a white symbol: the helper app's fallback icon (the
-//    installer swaps in this Mac's own MacBook Pro icon when it finds one) and
-//    the pane's Finder icon.
+//    The helper app's icon (also shown on its notifications) and the pane's
+//    Finder icon.
 // 2. build/Assets.xcassets -> actool -> Assets.car with the image set
 //    "SidebarIcon" used in the System Settings sidebar.
 //    1.0.5 had separate light and dark versions, but System Settings caches
@@ -59,17 +60,72 @@ func render(_ px: Int, _ style: Style) -> Data? {
     edge.lineWidth = max(1, s * 0.008)
     edge.stroke()
 
-    let config = NSImage.SymbolConfiguration(pointSize: s * 0.5, weight: .medium)
-        .applying(NSImage.SymbolConfiguration(paletteColors: [style.symbol]))
-    if let sym = NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: nil)?
-        .withSymbolConfiguration(config) {
-        let sz = sym.size
-        let scale: CGFloat = min(rect.width * 0.66 / sz.width, rect.height * 0.66 / sz.height)
-        let w: CGFloat = sz.width * scale, h: CGFloat = sz.height * scale
-        sym.draw(in: NSRect(x: (s - w) / 2, y: (s - h) / 2, width: w, height: h))
-    }
+    drawGlyph(in: rect, style: style)
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
+}
+
+/// The glyph, drawn from plain shapes: a laptop seen from the front (screen
+/// with a thick bezel, a base that widens towards you) with a gauge on the
+/// screen, for a tool that watches and controls the hardware.
+func drawGlyph(in rect: NSRect, style: Style) {
+    let w = rect.width
+    let ink = style.symbol
+    let screenW = w * 0.60, screenH = w * 0.40
+    let baseH = w * 0.075, gap = w * 0.012
+    let totalH = screenH + gap + baseH
+    let baseY = rect.midY - totalH / 2
+    let screenY = baseY + baseH + gap
+
+    // screen: white bezel, the tile's own gradient inside
+    let screen = NSRect(x: rect.midX - screenW / 2, y: screenY, width: screenW, height: screenH)
+    ink.setFill()
+    NSBezierPath(roundedRect: screen, xRadius: w * 0.045, yRadius: w * 0.045).fill()
+    let bezel = w * 0.035
+    let inner = screen.insetBy(dx: bezel, dy: bezel)
+    let innerPath = NSBezierPath(roundedRect: inner, xRadius: w * 0.018, yRadius: w * 0.018)
+    NSGradient(colors: [style.top, style.bottom])!.draw(in: innerPath, angle: -90)
+
+    // gauge on the screen: an arc, a needle and its hub
+    let c = NSPoint(x: inner.midX, y: inner.minY + inner.height * 0.24)
+    let radius = inner.height * 0.56
+    let stroke = w * 0.028
+    let arc = NSBezierPath()
+    arc.appendArc(withCenter: c, radius: radius, startAngle: 15, endAngle: 165)
+    arc.lineWidth = stroke
+    arc.lineCapStyle = .round
+    ink.setStroke()
+    arc.stroke()
+    let angle = 52.0 * Double.pi / 180
+    let needle = NSBezierPath()
+    needle.move(to: c)
+    needle.line(to: NSPoint(x: c.x + radius * 0.78 * CGFloat(cos(angle)), y: c.y + radius * 0.78 * CGFloat(sin(angle))))
+    needle.lineWidth = stroke
+    needle.lineCapStyle = .round
+    needle.stroke()
+    let hub = w * 0.026
+    ink.setFill()
+    NSBezierPath(ovalIn: NSRect(x: c.x - hub, y: c.y - hub, width: 2 * hub, height: 2 * hub)).fill()
+
+    // base: a trapezoid, wider at the front, with a small opening notch
+    let topW = screenW * 1.10, bottomW = screenW * 1.30
+    let base = NSBezierPath()
+    base.move(to: NSPoint(x: rect.midX - bottomW / 2, y: baseY))
+    base.line(to: NSPoint(x: rect.midX + bottomW / 2, y: baseY))
+    base.line(to: NSPoint(x: rect.midX + topW / 2, y: baseY + baseH))
+    base.line(to: NSPoint(x: rect.midX - topW / 2, y: baseY + baseH))
+    base.close()
+    base.lineJoinStyle = .round
+    base.lineWidth = w * 0.02
+    ink.setFill()
+    ink.setStroke()
+    base.fill()
+    base.stroke()
+    let notchW = w * 0.13, notchH = baseH * 0.38
+    style.bottom.setFill()
+    NSBezierPath(roundedRect: NSRect(x: rect.midX - notchW / 2, y: baseY + baseH - notchH,
+                                     width: notchW, height: notchH),
+                 xRadius: notchH / 2, yRadius: notchH / 2).fill()
 }
 
 func write(_ data: Data?, _ path: String) throws {

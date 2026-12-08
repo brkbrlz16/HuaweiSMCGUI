@@ -7,35 +7,23 @@ PANE="/Library/PreferencePanes/HuaweiSMC.prefPane"
 AGENT="/Library/LaunchAgents/com.local.hwsmc.plist"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-# 1. The helper shows this Mac's own MacBook Pro icon (from macOS's CoreTypes
-#    bundle) in its notifications. The bundled icon stays as the fallback.
-CT=/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources
-for pattern in "com.apple.macbookpro-16*" "com.apple.macbookpro-15*" "com.apple.macbookpro*" "com.apple.macbook-*" "SidebarLaptop.icns"; do
-    ICON=$(ls $CT/$pattern 2>/dev/null | head -n 1)
-    if [ -n "$ICON" ]; then
-        cp "$ICON" "$HELPER/Contents/Resources/HuaweiSMC.icns"
-        break
-    fi
-done
-codesign -s - -f --deep "$HELPER" >/dev/null 2>&1
-
 # The sidebar caches pane icons: make it reload ours
 touch "$PANE" "$PANE/Contents/Info.plist"
 
-# 2. Ownership and permissions
+# 1. Ownership and permissions
 chown -R root:wheel "$APPDIR" "$PANE" "$AGENT"
 chmod 644 "$AGENT"
 chmod 755 "$APPDIR/uninstall.sh"
 
-# 3. Command-line tool
+# 2. Command-line tool
 mkdir -p /usr/local/bin
 ln -sf "$HELPER/Contents/MacOS/hwsmc" /usr/local/bin/hwsmc
 
-# 4. Let macOS know the helper app (notifications, Login Items name and icon)
+# 3. Let macOS know the helper app (notifications, Login Items name and icon)
 "$LSREGISTER" -f "$HELPER" >/dev/null 2>&1
 touch "$HELPER"
 
-# 5. Start the helper for the logged-in user (other users get it at login)
+# 4. Start the helper for the logged-in user (other users get it at login)
 CU=$(stat -f%Su /dev/console)
 if [ -n "$CU" ] && [ "$CU" != "root" ] && [ "$CU" != "loginwindow" ]; then
     CUID=$(id -u "$CU")
@@ -43,6 +31,6 @@ if [ -n "$CU" ] && [ "$CU" != "root" ] && [ "$CU" != "loginwindow" ]; then
     launchctl bootstrap "gui/$CUID" "$AGENT"
 fi
 
-# 6. Reload System Settings so it picks up the new pane
+# 5. Reload System Settings so it picks up the new pane
 killall "System Settings" 2>/dev/null
 exit 0

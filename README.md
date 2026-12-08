@@ -1,84 +1,91 @@
 # HuaweiSMCGUI
 
-The macOS side of the HuaweiSMC kext for the Huawei MateBook 16
-(Ryzen 7 5800H) Hackintosh: a **System Settings pane**, the **HuaweiSMC helper**
-and the `hwsmc` command, installed together by **HuaweiSMC.pkg**.
+The macOS side of the **[HuaweiSMC](https://github.com/brkbrlz16/HuaweiSMC)**
+kext for the **Huawei MateBook 16 (AMD Ryzen 7 5800H)** Hackintosh. It has a
+System Settings pane, a background helper and the `hwsmc` command, installed
+together by **HuaweiSMC.pkg**.
 
-Needs the HuaweiSMC kext **0.4.3 or later** in your OpenCore EFI (installed
-separately). The pane and helper only talk to the kext; they have no drivers.
+> Not affiliated with or endorsed by Huawei or Apple.
 
-## What's in it
+## Features
 
-**System Settings → HuaweiSMC** (bottom of the sidebar; the Huawei key opens it too)
+**System Settings → HuaweiSMC** (bottom of the sidebar; the Huawei key opens it)
 
-| Section | |
+- **Power**: power source, charger wattage and port, power use, performance
+  mode, firmware power limits
+- **Charging**: macOS battery management status, custom charge limit,
+  Charge to Full Once
+- **Battery Health**: maximum capacity and cycle count; ⓘ shows capacities,
+  cell voltages, temperature, manufacture date and serial
+- **Temperatures and Fans**
+- **Keyboard**: backlight level, backlight timeout, Fn key priority (shared
+  with Huawei PC Manager in Windows), on-screen indicators on/off
+- **About**: helper status, versions, Uninstall
+
+**HuaweiSMC helper** (runs in the background for every user)
+
+- On-screen indicators in the macOS 26 style (Liquid Glass, top right) for
+  keyboard brightness (F3), microphone mute (F7), airplane mode (F9) and
+  performance mode (Fn+P)
+- Mic mute with the key's LED following the mute state; airplane mode turns
+  Wi-Fi and Bluetooth off and restores them
+- The Huawei key (F10) opens the settings pane
+- Notifications for Charging On Hold (with *Charge to Full Now*), full
+  charges, slow or unsupported chargers. With the indicators off, also mic,
+  airplane and performance mode.
+- Keeps the custom charge limit applied after login
+
+## Requirements
+
+- HuaweiSMC kext 0.4.9 or later in your OpenCore EFI (installed separately)
+- macOS 26 (Tahoe)
+- Recommended: [brkbrlz16/VirtualSMC](https://github.com/brkbrlz16/VirtualSMC)
+  for the macOS charge limit status
+
+## Install and uninstall
+
+Open **HuaweiSMC.pkg** (from Releases or the latest Actions build) and follow
+the installer. It installs the pane for all users, starts the helper and adds
+`hwsmc` to `/usr/local/bin`. The first time you press F9, allow HuaweiSMC to
+use Bluetooth.
+
+To uninstall, use **Uninstall…** in the pane's About section, or run
+`sudo "/Library/Application Support/HuaweiSMC/uninstall.sh" --limit-off`.
+Both also turn the custom charge limit off. The kext stays in your EFI.
+
+## `hwsmc` commands
+
+| Command | |
 |---|---|
-| Power | battery and charging state, charger wattage and port, power use on battery, performance mode, the firmware's processor power limits |
-| Charging | macOS battery management status (through the VirtualSMC fork), optional custom charge limit with confirmation |
-| Battery Health | maximum capacity, cycle count; ⓘ opens capacity, cells, voltage, temperature, name, manufacturer, serial, manufacture date |
-| Temperatures and Fans | processor, memory, mainboard, battery, both fans |
-| Keyboard | backlight timeout, Fn key priority (shared with Windows) |
-| About | helper status, versions |
+| `hwsmc status` | everything the kext reports |
+| `hwsmc settings` | open the pane |
+| `hwsmc chargelimit off\|50..100` | custom charge limit |
+| `hwsmc chargefull [cancel]` | charge to 100% once |
+| `hwsmc perf on\|off\|status` | performance mode (on AC, 20% battery or more) |
+| `hwsmc fnpriority functions\|hotkeys\|status` | Fn key priority |
+| `hwsmc kbdtimeout 0\|5\|10\|15\|30\|60\|300` | backlight timeout, seconds |
+| `hwsmc hud on\|off\|status` | on-screen indicators |
+| `hwsmc kbdhud test` | show each indicator once |
+| `hwsmc kbdhud dim dark\|light 0..0.6`, `variant N\|off\|default`, `clear\|regular` | tune the indicator glass |
+| `hwsmc mic`, `hwsmc airplane` | same as F7, F9 |
+| `hwsmc ecdump` | read-only dump of the EC |
+| `hwsmc version` | helper version |
 
-Built with SwiftUI's grouped form, the layout System Settings uses for its own
-pages. Temperatures follow your region's unit.
+## Notes
 
-**HuaweiSMC helper** (`HuaweiSMC Helper.app`, runs in the background for every user)
-
-- F7 mute the microphone (LED follows the mute state), F9 airplane mode,
-  Huawei key (F10) opens the settings pane
-- notifications for slow / unsupported chargers and performance mode, as a
-  normal Mac app: listed under **HuaweiSMC** in System Settings → Notifications,
-  with this Mac's MacBook Pro icon and an SF Symbol for each event; clicking one
-  opens the settings
-- keeps a copy of the custom charge limit as a fallback (see below)
-
-**`hwsmc`** in Terminal: `hwsmc status`, `hwsmc settings`, `hwsmc chargelimit`,
-`hwsmc perf`, `hwsmc fnpriority`, `hwsmc kbdtimeout`, `hwsmc ecdump`, …
-
-## Custom charge limit
-
-Off by default: macOS manages charging through the VirtualSMC fork. Turning it
-on asks for confirmation (and says if macOS is currently holding the charge),
-because while it's on, HuaweiSMC enforces its limit and macOS's battery
-management can't change it.
-
-The kext stores the limit in NVRAM and applies it from boot, before login, so
-it survives sleep and restarts. If the firmware / OpenCore doesn't keep NVRAM,
-the pane says so, and the helper applies its own copy at each login instead.
-
-## Install
-
-1. Download `HuaweiSMCGUI.zip` from the latest Actions run and unzip it.
-2. Open `HuaweiSMC.pkg`. It isn't signed by an Apple developer ID, so macOS
-   will refuse it the first time: open **System Settings → Privacy & Security**,
-   scroll down and click **Open Anyway**. Or install from Terminal:
-   `sudo installer -pkg HuaweiSMC.pkg -target /`
-3. Allow notifications when macOS asks.
-
-The installer replaces older manual installs (the per-user LaunchAgent,
-`/usr/local/bin/hwsmc`, test panes).
-
-Installs to:
-
-```
-/Library/PreferencePanes/HuaweiSMC.prefPane
-/Library/Application Support/HuaweiSMC/HuaweiSMC Helper.app
-/Library/Application Support/HuaweiSMC/uninstall.sh
-/Library/LaunchAgents/com.local.hwsmc.plist
-/usr/local/bin/hwsmc  (link to the helper)
-```
-
-Helper log: `~/Library/Logs/hwsmc.log`
-
-## Uninstall
-
-```
-sudo "/Library/Application Support/HuaweiSMC/uninstall.sh"
-```
+- The pane is sandboxed by System Settings, so it changes settings through the
+  kext; the helper does what needs more access (Bluetooth, uninstalling).
+- The indicators use two undocumented AppKit interfaces for their glass. If a
+  macOS update breaks the look, `hwsmc kbdhud variant off` switches to the
+  standard glass.
+- Airplane mode uses undocumented IOBluetooth functions.
 
 ## Build
 
-Push to GitHub. The workflow runs on `macos-26-intel`: it renders the icon
-from Apple's SF Symbols, builds the helper app and the pane with `swiftc`,
-signs them ad hoc and packs `HuaweiSMC.pkg` with `pkgbuild` / `productbuild`.
+GitHub Actions builds the helper, pane, icon and installer package on
+`macos-26-intel` and uploads `HuaweiSMCGUI.zip`.
+
+## License and credits
+
+BSD 3-Clause, see [LICENSE](LICENSE). Credits and references are in
+[CREDITS.md](CREDITS.md).

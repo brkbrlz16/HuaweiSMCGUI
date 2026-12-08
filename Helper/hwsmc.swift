@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.23"
+let HELPER_VERSION = "1.0.24"
 
 // MARK: - Event codes (must match the kext)
 
@@ -386,10 +386,10 @@ func toggleMic() {
     }
     updateMicLED()
     let muted = micIsMuted()
-    if isDaemon {
+    if isDaemon && hudOn() {
         HUD.shared.showStatus(symbol: muted ? "mic.slash.fill" : "mic.fill", title: "Microphone",
                               state: muted ? "Muted" : "Unmuted")
-    } else if muted {       // hwsmc mic from Terminal: the process ends before a HUD could show
+    } else if muted {       // indicators off, or hwsmc mic from Terminal (it quits before a HUD could show)
         notify("Microphone Muted", "Apps can't hear you until you press the mute key again.",
                symbol: "mic.slash.fill", id: "mic")
     } else {
@@ -463,7 +463,7 @@ func toggleAirplane() {
         do { try wifi?.setPower(false) } catch { hlog("Wi-Fi off failed: \(error)") }
         btSet?(0)
         hlog("airplane ON (Wi-Fi was \(wifiOn), Bluetooth was \(btOn))")
-        if isDaemon { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "On") }
+        if isDaemon && hudOn() { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "On") }
         else { notify("Airplane Mode On", "Wi-Fi and Bluetooth are off.", symbol: "airplane", id: "airplane") }
     } else {
         var w = defaults.bool(forKey: "savedWifi")
@@ -473,7 +473,7 @@ func toggleAirplane() {
         if w { do { try wifi?.setPower(true) } catch { hlog("Wi-Fi on failed: \(error)") } }
         if b { btSet?(1) }
         hlog("airplane OFF (restored Wi-Fi \(w), Bluetooth \(b))")
-        if isDaemon { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "Off", dimmedIcon: true) }
+        if isDaemon && hudOn() { HUD.shared.showStatus(symbol: "airplane", title: "Airplane Mode", state: "Off", dimmedIcon: true) }
         else { notify("Airplane Mode Off", "Wi-Fi and Bluetooth are restored.", symbol: "wifi", id: "airplane") }
     }
 }
@@ -500,11 +500,17 @@ func isRepeat(_ code: UInt32) -> Bool {
 
 var perfRevertedAt: Date?
 
-/// Performance mode changes show as a HUD, except while System Settings is in
-/// front: then the change came from the pane, whose switch already shows it.
-func showPerfStatus(symbol: String, state: String, dimmedIcon: Bool = false) {
+/// Performance mode changes show as a HUD (a notification with the
+/// indicators off), except while System Settings is in front: then the change
+/// came from the pane, whose switch already shows it.
+func showPerfStatus(symbol: String, state: String, dimmedIcon: Bool = false,
+                    noteTitle: String, noteText: String) {
     if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" { return }
-    HUD.shared.showStatus(symbol: symbol, title: "Performance Mode", state: state, dimmedIcon: dimmedIcon)
+    if hudOn() {
+        HUD.shared.showStatus(symbol: symbol, title: "Performance Mode", state: state, dimmedIcon: dimmedIcon)
+    } else {
+        notify(noteTitle, noteText, symbol: symbol, id: "perf")
+    }
 }
 
 func handleEvent(_ code: UInt32) {
@@ -544,16 +550,24 @@ func handleEvent(_ code: UInt32) {
             hlog("  battery \(pct)%: below \(PERF_MIN_BATTERY)%, switching back to balanced")
             perfRevertedAt = Date()
             setProp("HWSMC-Perf", 0)
-            showPerfStatus(symbol: "battery.25percent", state: "Needs at least \(PERF_MIN_BATTERY)% battery")
+            showPerfStatus(symbol: "battery.25percent", state: "Needs at least \(PERF_MIN_BATTERY)% battery",
+                           noteTitle: "Battery Too Low for Performance Mode",
+                           noteText: "Performance mode needs at least \(PERF_MIN_BATTERY)% battery.")
             return
         }
-        showPerfStatus(symbol: "gauge.with.dots.needle.67percent", state: "On")
+        showPerfStatus(symbol: "gauge.with.dots.needle.67percent", state: "On",
+                       noteTitle: "Performance Mode On",
+                       noteText: "Your Mac can use up to 54 W while plugged in. The fans may run louder.")
     case EV_PERF_OFF:
         // Silent when it's our own revert from the battery rule.
         if let t = perfRevertedAt, Date().timeIntervalSince(t) < 5 { perfRevertedAt = nil; return }
-        showPerfStatus(symbol: "gauge.with.dots.needle.33percent", state: "Off", dimmedIcon: true)
+        showPerfStatus(symbol: "gauge.with.dots.needle.33percent", state: "Off", dimmedIcon: true,
+                       noteTitle: "Performance Mode Off",
+                       noteText: "Your Mac is back to balanced power (up to 45 W).")
     case EV_PERF_REFUSED:
-        showPerfStatus(symbol: "powerplug", state: "Connect to power to turn on")
+        showPerfStatus(symbol: "powerplug", state: "Connect to power to turn on",
+                       noteTitle: "Connect to Power",
+                       noteText: "Performance mode is available only while your Mac is plugged in.")
     case EV_CHARGELIMIT_CHANGED:
         syncChargeLimitFromKext()
     case EV_FULL_STARTED:
@@ -572,6 +586,9 @@ func handleEvent(_ code: UInt32) {
         runUninstaller()
     case 0xC010...0xC012:
         keyboardLevelChanged(Int(code - 0xC010))
+    case 0xC020, 0xC021:                       // switched in the settings pane or with hwsmc hud
+        setHUD(code == 0xC021, tellKext: false)
+        hlog("on-screen indicators \(code == 0xC021 ? "on" : "off")")
     default: break
     }
 }
@@ -600,6 +617,7 @@ func attachToKext() -> Bool {
     setProp("HWSMC-HelperPID", Int(getpid()))
     restoreChargeLimit()
     kbdLastLevel = kextInt("kbd-backlight-level") ?? -1
+    if kextInt("hud-enabled") != nil { setProp("HWSMC-HUD", hudOn() ? 1 : 0) }   // kext 0.4.9+
     return true
 }
 
@@ -701,7 +719,7 @@ func keyboardLevelChanged(_ level: Int) {
         }
     }
     hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)])")
-    guard defaults.object(forKey: "kbdHUD") as? Bool ?? true,
+    guard hudOn(),
           Date().timeIntervalSince(lastWake) > 5 else { return }   // the EC may restore it after sleep
     KeyboardHUD.shared.show(level: level)
 }
@@ -1030,6 +1048,21 @@ func syncChargeLimitFromKext() {
 
 var isDaemon = false
 
+/// "Show on-screen indicators" (all of them: F3, F7, F9, Fn+P). Off: F3 shows
+/// nothing, the others fall back to notifications. Saved here; the kext keeps a
+/// copy (hud-enabled, kext 0.4.9) so the sandboxed settings pane can show and
+/// change it.
+func hudOn() -> Bool {
+    if let v = defaults.object(forKey: "hudEnabled") as? Bool { return v }
+    return defaults.object(forKey: "kbdHUD") as? Bool ?? true      // 1.0.12-1.0.23 setting
+}
+func setHUD(_ on: Bool, tellKext: Bool) {
+    defaults.set(on, forKey: "hudEnabled")
+    defaults.removeObject(forKey: "kbdHUD")
+    defaults.synchronize()
+    if tellKext { setProp("HWSMC-HUD", on ? 1 : 0) }
+}
+
 func runDaemon() -> Never {
     isDaemon = true
     // The LaunchAgent is shared by all users, so the log path is set here.
@@ -1090,7 +1123,8 @@ func usage() -> Never {
            hwsmc micled 0|1
            hwsmc chargelimit off|50..100
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
-           hwsmc kbdhud on|off|test   keyboard brightness indicator on F3
+           hwsmc hud on|off|status    on-screen indicators for F3, F7, F9 and Fn+P
+           hwsmc kbdhud test          show every indicator once
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
            hwsmc kbdhud dim dark|light 0..0.6   dimming layer opacity (default dark 0.30, light 0.15)
            hwsmc kbdhud dimpos under|over       dimming layer behind the glass (Apple's way) or on it
@@ -1171,10 +1205,9 @@ case "kbdhud":
         defaults.synchronize()
         print("Glass style \(args[2]). The helper uses it from its next start (or try it now with: hwsmc kbdhud test).")
         exit(0)
-    case "on", "off":
-        defaults.set(args[2] == "on", forKey: "kbdHUD")
-        defaults.synchronize()
-        print("Keyboard brightness indicator \(args[2]). The helper reads this setting on each F3 press.")
+    case "on", "off":                          // older name of hwsmc hud on|off
+        setHUD(args[2] == "on", tellKext: true)
+        print("On-screen indicators \(args[2]).")
         exit(0)
     case "explore":
         // hwsmc kbdhud explore [from] [to]: clear glass, no dimming, one private
@@ -1226,6 +1259,13 @@ case "kbdhud":
         app.run()
     default: usage()
     }
+case "hud":
+    // master switch for all on-screen indicators (also in the settings pane)
+    guard args.count == 3, ["on", "off", "status"].contains(args[2]) else { usage() }
+    if args[2] == "status" { print(hudOn() ? "on" : "off"); exit(0) }
+    setHUD(args[2] == "on", tellKext: true)
+    print("On-screen indicators \(args[2])." + (args[2] == "off" ? " F7, F9 and Fn+P use notifications instead; F3 shows nothing." : ""))
+    exit(0)
 case "perf":
     guard args.count == 3 else { usage() }
     switch args[2] {

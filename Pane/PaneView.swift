@@ -120,6 +120,7 @@ struct PaneView: View {
                 Toggle("", isOn: Binding(get: { model.perfOn }, set: { model.setPerf($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .controlSize(.mini)                 // System Settings' own switch size
                     .disabled(!model.perfAllowed && !model.perfOn)
             }
             SettingsDivider()
@@ -181,6 +182,7 @@ struct PaneView: View {
                     }))
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .controlSize(.mini)                 // System Settings' own switch size
             }
             SettingsDivider()
             SettingsRow(title: "Charge Limit") {
@@ -326,7 +328,22 @@ struct PaneView: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
+            SettingsDivider()
+            SettingsRow(title: "Show On-Screen Indicators", subtitle: hudSubtitle) {
+                Toggle("", isOn: Binding(get: { model.hudEnabled }, set: { model.setHUD($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(!model.hudSupported || !model.helperRunning)
+            }
         }
+    }
+
+    private var hudSubtitle: String {
+        if !model.hudSupported { return "Needs HuaweiSMC kext 0.4.9 or later" }
+        if !model.helperRunning { return "Needs the HuaweiSMC helper" }
+        return model.hudEnabled ? "Keyboard brightness, microphone, airplane and performance mode"
+                                : "Off: notifications for microphone, airplane and performance mode"
     }
 
     // MARK: About
