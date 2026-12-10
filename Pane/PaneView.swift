@@ -34,7 +34,7 @@ struct PaneView: View {
             }
             helpRow
         }
-        // like Apple's panes: groups start right under the title bar, 20 pt sides
+        // like Apple's panes, the groups start right under the title bar
         .padding(.horizontal, SettingsMetrics.pageInset)
         .padding(.bottom, SettingsMetrics.pageInset)
         .frame(width: SettingsMetrics.paneWidth, alignment: .topLeading)
@@ -214,7 +214,7 @@ struct PaneView: View {
             }
             SettingsDivider()
             SettingsRow(title: "Charging Sound", subtitle: chimeSubtitle) {
-                Toggle("", isOn: Binding(get: { model.chimeEnabled }, set: { model.setChime($0) }))
+                Toggle("", isOn: Binding(get: { model.chimeSupported && model.chimeEnabled }, set: { model.setChime($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
@@ -367,7 +367,7 @@ struct PaneView: View {
             }
             SettingsDivider()
             SettingsRow(title: "Show On-Screen Indicators", subtitle: hudSubtitle) {
-                Toggle("", isOn: Binding(get: { model.hudEnabled }, set: { model.setHUD($0) }))
+                Toggle("", isOn: Binding(get: { model.hudSupported && model.hudEnabled }, set: { model.setHUD($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
@@ -456,7 +456,7 @@ struct BatteryInfoSheet: View {
                     LabeledContent("Full Charge Capacity") { Text(mah("full-charge-mah")) }
                     LabeledContent("Design Capacity") { Text(mah("design-mah")) }
                     LabeledContent("Remaining Charge") { Text(mah("remaining-mah")) }
-                    LabeledContent("Charge Level (EC)") { Text(d("ec-soc-pct").map { "\($0)%" } ?? "–") }
+                    LabeledContent("Charge Level (EC)") { Text(model.ecChargeLevel.map { "\($0)%" } ?? "–") }
                     LabeledContent("Huawei Health Estimate") { Text(d("health-fw").map { "\($0)%" } ?? "–") }
                     LabeledContent("Cycle Count") { Text(d("cycles").map { Fmt.int($0) } ?? "–") }
                 }

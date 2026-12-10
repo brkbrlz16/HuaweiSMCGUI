@@ -186,7 +186,7 @@ SRC=$(ioreg -rw0 -c HuaweiSMCWMI -l | grep -o '"macos-charge-limit-source" = "[^
 FORK=$(ioreg -rw0 -c SMCBatteryManager -l | grep '"ChargeLimit"')
 echo "$FORK" | grep -q '"Supported"=Yes' && pass "VirtualSMC fork: charge limit supported" || fail "VirtualSMC fork doesn't report charge-limit support"
 say "  fork status: $(echo "$FORK" | grep -o '"Status"="[^"]*"')"
-ESOC=$(sub ec-soc-pct)
+ESOC=$(echo "$FORK" | grep -o '"ECStateOfCharge"=[0-9]*' | cut -d= -f2)
 [ -n "$ESOC" ] && say "  EC's own charge level: $ESOC% (macOS shows $PCT%)"
 
 title "Settings"

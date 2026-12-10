@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.0.25"
+let PANE_VERSION = "1.0.26"
 
 final class PaneModel: NSObject, ObservableObject {
 
@@ -164,6 +164,11 @@ final class PaneModel: NSObject, ObservableObject {
         return l
     }
     var macOSLimitSupported: Bool { (macOSLimit?["Supported"] as? Bool) ?? false }
+    /// The EC's own battery percentage, as the VirtualSMC fork reads it (EC 0x98)
+    var ecChargeLevel: Int? {
+        guard let v = num("ECStateOfCharge", in: macOSLimit), v >= 0, v <= 100 else { return nil }
+        return v
+    }
 
     var cpuName: String {
         var size = 0

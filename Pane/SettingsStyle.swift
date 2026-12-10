@@ -11,8 +11,8 @@ import SwiftUI
 import AppKit
 
 enum SettingsMetrics {
-    static let paneWidth: CGFloat = 500       // the width of Apple's own panes (measured, Tahoe)
-    static let pageInset: CGFloat = 20        // side and bottom margin; no top margin, as in Apple's panes
+    static let paneWidth: CGFloat = 660       // what System Settings gives an old-style pane (fixed)
+    static let pageInset: CGFloat = 40        // side and bottom margin; no top margin, as in Apple's panes
     static let groupSpacing: CGFloat = 22
     static let rowInsetH: CGFloat = 10
     static let rowInsetV: CGFloat = 9
