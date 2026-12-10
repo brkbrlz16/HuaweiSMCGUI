@@ -14,13 +14,15 @@ together by **HuaweiSMC.pkg**.
 - **Power**: power source, charger wattage and port, power use, performance
   mode, firmware power limits
 - **Charging**: macOS battery management status, custom charge limit,
-  Charge to Full Once
+  Charge to Full Once, charging sound
 - **Battery Health**: maximum capacity and cycle count; ⓘ shows capacities,
   cell voltages, temperature, manufacture date and serial
 - **Temperatures and Fans**
 - **Keyboard**: backlight level, backlight timeout, Fn key priority (shared
   with Huawei PC Manager in Windows), on-screen indicators on/off
 - **About**: helper status, versions, Uninstall
+- Found by System Settings' search (e.g. "charge limit", "fan"), with a ?
+  button that opens this page
 
 **HuaweiSMC helper** (runs in the background for every user)
 
@@ -30,6 +32,8 @@ together by **HuaweiSMC.pkg**.
 - Mic mute with the key's LED following the mute state; airplane mode turns
   Wi-Fi and Bluetooth off and restores them
 - The Huawei key (F10) opens the settings pane
+- The Mac charging sound when you connect power (no polling: it reacts to
+  macOS's power-source notifications)
 - Notifications for Charging On Hold (with *Charge to Full Now*), full
   charges, slow or unsupported chargers. With the indicators off, also mic,
   airplane and performance mode.
@@ -37,7 +41,7 @@ together by **HuaweiSMC.pkg**.
 
 ## Requirements
 
-- HuaweiSMC kext 0.4.9 or later in your OpenCore EFI (installed separately)
+- HuaweiSMC kext 0.4.10 or later in your OpenCore EFI (installed separately)
 - macOS 26 (Tahoe)
 - Recommended: [brkbrlz16/VirtualSMC](https://github.com/brkbrlz16/VirtualSMC)
   for the macOS charge limit status
@@ -66,10 +70,12 @@ Both also turn the custom charge limit off. The kext stays in your EFI.
 | `hwsmc kbdtimeout 0\|5\|10\|15\|30\|60\|300` | backlight timeout, seconds |
 | `hwsmc hud on\|off\|status` | on-screen indicators |
 | `hwsmc kbdhud test` | show each indicator once |
+| `hwsmc chime on\|off\|status\|test` | charging sound |
 | `hwsmc kbdhud dim dark\|light 0..0.6`, `variant N\|off\|default`, `clear\|regular` | tune the indicator glass |
 | `hwsmc mic`, `hwsmc airplane` | same as F7, F9 |
 | `hwsmc ecdump` | read-only dump of the EC |
 | `hwsmc version` | helper version |
+| `hwsmc check` | guided check of the kext, helper and pane (saves a report to the Desktop) |
 
 ## Notes
 

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>HuaweiSMC</key>
+	<dict>
+		<key>localizableStrings</key>
+		<array>
+			<dict>
+				<key>title</key>
+				<string>HuaweiSMC</string>
+				<key>index</key>
+				<string>Huawei, MateBook, battery, charging, charge limit, charge to full, charger, charging sound, chime, battery health, cycle count, performance mode, power, power limit, fan, fans, temperature, keyboard, keyboard backlight, backlight timeout, Fn key, function keys, hotkeys, on-screen indicators, microphone mute, airplane mode, EC, SMC</string>
+			</dict>
+		</array>
+	</dict>
+</dict>
+</plist>

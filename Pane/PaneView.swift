@@ -32,8 +32,11 @@ struct PaneView: View {
             } else {
                 missingKextSection
             }
+            helpRow
         }
-        .padding(SettingsMetrics.pageInset)
+        // like Apple's panes: groups start right under the title bar, 20 pt sides
+        .padding(.horizontal, SettingsMetrics.pageInset)
+        .padding(.bottom, SettingsMetrics.pageInset)
         .frame(width: SettingsMetrics.paneWidth, alignment: .topLeading)
         .onAppear { syncDraft() }
         .onChange(of: model.customLimit) { _ in syncDraft() }
@@ -208,6 +211,40 @@ struct PaneView: View {
                 }
                 .disabled(!model.fullCharging &&
                           (!on || !model.onAC || model.customLimit >= 100 || !model.fullChargeSupported))
+            }
+            SettingsDivider()
+            SettingsRow(title: "Charging Sound", subtitle: chimeSubtitle) {
+                Toggle("", isOn: Binding(get: { model.chimeEnabled }, set: { model.setChime($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(!model.chimeSupported || !model.helperRunning)
+            }
+        }
+    }
+
+    private var chimeSubtitle: String {
+        if !model.chimeSupported { return "Needs HuaweiSMC kext 0.4.10 or later" }
+        if !model.helperRunning { return "Needs the HuaweiSMC helper" }
+        return "Play a sound when you connect power"
+    }
+
+    private func openHelp() {
+        if let url = URL(string: "https://github.com/brkbrlz16/HuaweiSMCGUI#readme") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// The round "?" button at the bottom right, as on Apple's settings pages.
+    private var helpRow: some View {
+        HStack {
+            Spacer()
+            if #available(macOS 14.0, *) {
+                HelpLink { openHelp() }
+            } else {
+                Button(action: openHelp) { Image(systemName: "questionmark") }
+                    .buttonStyle(.bordered)
+                    .clipShape(Circle())
             }
         }
     }
@@ -419,6 +456,7 @@ struct BatteryInfoSheet: View {
                     LabeledContent("Full Charge Capacity") { Text(mah("full-charge-mah")) }
                     LabeledContent("Design Capacity") { Text(mah("design-mah")) }
                     LabeledContent("Remaining Charge") { Text(mah("remaining-mah")) }
+                    LabeledContent("Charge Level (EC)") { Text(d("ec-soc-pct").map { "\($0)%" } ?? "–") }
                     LabeledContent("Huawei Health Estimate") { Text(d("health-fw").map { "\($0)%" } ?? "–") }
                     LabeledContent("Cycle Count") { Text(d("cycles").map { Fmt.int($0) } ?? "–") }
                 }

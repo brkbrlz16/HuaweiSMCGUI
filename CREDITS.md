@@ -13,6 +13,8 @@ HuaweiSMCGUI.
   under Apple's terms for SF Symbols. They are not used in any app icon: the
   HuaweiSMC icon is an original drawing (`Tools/make-icon.swift`). The keyboard
   "off" indicator icon is drawn from the `light.max` symbol, struck through.
+- **Charging sound**: macOS's own PowerChime sound, played from where macOS
+  keeps it. It is not included in this project.
 - **Human Interface Guidelines** (Materials): the recipe for clear Liquid Glass
   with a dimming layer behind it, used for the on-screen indicators.
 - **Private interfaces**: the helper uses a few undocumented macOS functions:

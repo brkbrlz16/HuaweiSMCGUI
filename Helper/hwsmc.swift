@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.24"
+let HELPER_VERSION = "1.0.25"
 
 // MARK: - Event codes (must match the kext)
 
@@ -586,6 +586,9 @@ func handleEvent(_ code: UInt32) {
         runUninstaller()
     case 0xC010...0xC012:
         keyboardLevelChanged(Int(code - 0xC010))
+    case 0xC030, 0xC031:                       // charging sound, switched in the settings pane
+        setChime(code == 0xC031, tellKext: false)
+        hlog("charging sound \(code == 0xC031 ? "on" : "off")")
     case 0xC020, 0xC021:                       // switched in the settings pane or with hwsmc hud
         setHUD(code == 0xC021, tellKext: false)
         hlog("on-screen indicators \(code == 0xC021 ? "on" : "off")")
@@ -618,6 +621,7 @@ func attachToKext() -> Bool {
     restoreChargeLimit()
     kbdLastLevel = kextInt("kbd-backlight-level") ?? -1
     if kextInt("hud-enabled") != nil { setProp("HWSMC-HUD", hudOn() ? 1 : 0) }   // kext 0.4.9+
+    if kextInt("chime-enabled") != nil { setProp("HWSMC-Chime", chimeOn() ? 1 : 0) } // kext 0.4.10+
     return true
 }
 
@@ -656,8 +660,45 @@ func batteryIsCharging() -> Bool {
     return false
 }
 
+/// True for a few seconds after a wake, timed from the kext's own wake count:
+/// it learns of the wake before macOS tells apps, so this has no race.
+/// (Asks the kext for fresh values; only called on rare events.)
+func justWoke(within seconds: Int = 5) -> Bool {
+    if Date().timeIntervalSince(lastWake) < Double(seconds) { return true }
+    _ = setProp("HWSMC-Refresh", 1)
+    guard let w = kextInt("wakes"), w > 0, let s = kextInt("seconds-since-wake") else { return false }
+    return s < seconds
+}
+
+// MARK: - Charging sound
+
+/// Plays the Mac's charging sound when power is connected, like a MacBook.
+/// Driven by the same power-source notifications as Charging On Hold: no
+/// polling. Not on wake (power plugged in while asleep) or at login.
+/// Switch: settings pane (through the kext, 0.4.10+) or hwsmc chime on|off.
+let chimePath = "/System/Library/CoreServices/PowerChime.app/Contents/Resources/connect_power.aif"
+var lastOnAC: Bool?
+var chimeSound: NSSound?
+
+func chimeOn() -> Bool { defaults.object(forKey: "chimeEnabled") as? Bool ?? true }
+func setChime(_ on: Bool, tellKext: Bool) {
+    defaults.set(on, forKey: "chimeEnabled")
+    defaults.synchronize()
+    if tellKext { setProp("HWSMC-Chime", on ? 1 : 0) }
+}
+func playChime() {
+    guard FileManager.default.fileExists(atPath: chimePath) else { hlog("charging sound not found"); return }
+    chimeSound = NSSound(contentsOfFile: chimePath, byReference: true)
+    chimeSound?.play()
+}
+
 func checkChargeHold() {
     let (pct, onAC) = powerInfo()
+    if let was = lastOnAC, !was, onAC, chimeOn(), !justWoke() {
+        hlog("power connected: charging sound")
+        playChime()
+    }
+    lastOnAC = onAC
     if !onAC { sawCharging = false; return }
     if batteryIsCharging() { sawCharging = true; return }
     guard sawCharging, let p = pct else { return }
@@ -678,6 +719,7 @@ func watchChargeHold() {
     CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
     powerSource = src
     sawCharging = batteryIsCharging()
+    lastOnAC = powerInfo().onAC
 }
 
 // MARK: - Keyboard brightness HUD
@@ -720,7 +762,7 @@ func keyboardLevelChanged(_ level: Int) {
     }
     hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)])")
     guard hudOn(),
-          Date().timeIntervalSince(lastWake) > 5 else { return }   // the EC may restore it after sleep
+          !justWoke() else { return }              // the EC restores the level after sleep
     KeyboardHUD.shared.show(level: level)
 }
 
@@ -1124,6 +1166,8 @@ func usage() -> Never {
            hwsmc chargelimit off|50..100
            hwsmc chargefull [cancel]  charge to 100% once, then the limit again
            hwsmc hud on|off|status    on-screen indicators for F3, F7, F9 and Fn+P
+           hwsmc chime on|off|status|test   charging sound when power is connected
+           hwsmc check                guided sanity check of the kext, helper and pane
            hwsmc kbdhud test          show every indicator once
            hwsmc kbdhud clear|regular glass style of the indicator (default clear)
            hwsmc kbdhud dim dark|light 0..0.6   dimming layer opacity (default dark 0.30, light 0.15)
@@ -1259,6 +1303,29 @@ case "kbdhud":
         app.run()
     default: usage()
     }
+case "chime":
+    // charging sound when power is connected (also in the settings pane)
+    guard args.count == 3, ["on", "off", "status", "test"].contains(args[2]) else { usage() }
+    switch args[2] {
+    case "status": print(chimeOn() ? "on" : "off")
+    case "test":
+        playChime()
+        Thread.sleep(forTimeInterval: 2)
+    default:
+        setChime(args[2] == "on", tellKext: true)
+        print("Charging sound \(args[2]).")
+    }
+    exit(0)
+case "check":
+    // the guided sanity check (installed with the helper)
+    let script = "/Library/Application Support/HuaweiSMC/hwsmc-check.sh"
+    guard FileManager.default.fileExists(atPath: script) else { print("Not installed: \(script)"); exit(1) }
+    let argv = ["/bin/bash", script] + Array(args.dropFirst(2))
+    var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
+    cargs.append(nil)
+    execv("/bin/bash", &cargs)                 // replaces this process; returns only on failure
+    print("Could not start the check script.")
+    exit(1)
 case "hud":
     // master switch for all on-screen indicators (also in the settings pane)
     guard args.count == 3, ["on", "off", "status"].contains(args[2]) else { usage() }

@@ -15,7 +15,7 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.24</string>
+	<string>1.0.25</string>
 	<key>CFBundleVersion</key>
 	<string>6</string>
 	<key>CFBundleIconFile</key>
@@ -26,6 +26,8 @@
 	<string>HuaweiSMCPane</string>
 	<key>NSPrefPaneIconFile</key>
 	<string>SidebarIcon</string>
+	<key>NSPrefPaneSearchParameters</key>
+	<string>HuaweiSMC</string>
 	<key>NSPrefPaneIconLabel</key>
 	<string> HuaweiSMC</string>
 </dict>
