@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.26"
+let HELPER_VERSION = "1.0.27"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1022,6 +1022,13 @@ final class HUD {
         return p
     }
 
+    func hideNow() {
+        hide?.cancel()
+        hide = nil
+        panel?.alphaValue = 0
+        panel?.orderOut(nil)
+    }
+
     private func present(_ p: HUDPanel, hold: Double) {
         // Top right of the screen with the menu bar, below it, like macOS 26's own
         if let screen = NSScreen.screens.first {
@@ -1118,6 +1125,10 @@ func runDaemon() -> Never {
     app.setActivationPolicy(.accessory)
     NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                       object: nil, queue: .main) { _ in lastWake = Date() }
+    // an indicator shown right before sleep would freeze on screen (its timer
+    // doesn't run asleep) and still be there after wake: hide it now
+    NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification,
+                                                      object: nil, queue: .main) { _ in HUD.shared.hideNow() }
     setupNotifications()
     watchDefaultInputChanges()
     watchMic()

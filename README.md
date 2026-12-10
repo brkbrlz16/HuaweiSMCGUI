@@ -21,8 +21,7 @@ together by **HuaweiSMC.pkg**.
 - **Keyboard**: backlight level, backlight timeout, Fn key priority (shared
   with Huawei PC Manager in Windows), on-screen indicators on/off
 - **About**: helper status, versions, Uninstall
-- Found by System Settings' search (e.g. "charge limit", "fan"), with a ?
-  button that opens this page
+- A ? button that opens this page
 
 **HuaweiSMC helper** (runs in the background for every user)
 
