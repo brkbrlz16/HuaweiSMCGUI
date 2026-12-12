@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.28"
+let HELPER_VERSION = "1.0.29"
 
 // MARK: - Event codes (must match the kext)
 
@@ -745,6 +745,21 @@ var kbdLevelBeforeTimeout = -1
 /// off, and back when you type. Neither is an F3 press, so no indicator then.
 var kbdLastChange = Date.distantPast
 
+/// Once after each wake, when the kext's quiet window is over: take the level
+/// the kext saw while it was quiet (its cached value, no EC read). If the light
+/// was on before sleep and is off now, treat it like the inactivity timeout,
+/// so the light coming back when you type shows no indicator.
+func syncKbdLevelAfterWake() {
+    guard kbdLastChange < lastWake, let now = kextInt("kbd-backlight-level"), now != kbdLastLevel else { return }
+    let before = kbdLastLevel
+    kbdLastLevel = now
+    if now == 0, before > 0 {
+        kbdTimedOut = true
+        kbdLevelBeforeTimeout = before
+    }
+    hlog("keyboard backlight after wake: \(before) -> \(now) (no indicator)")
+}
+
 func keyboardLevelChanged(_ level: Int) {
     let before = kbdLastLevel
     kbdLastLevel = level
@@ -768,6 +783,13 @@ func keyboardLevelChanged(_ level: Int) {
             hlog("keyboard backlight back on (activity)")
             return
         }
+    }
+    // The kext stays quiet around sleep, so a change made then (the EC turns
+    // the light off while asleep) never reaches us. The light coming back
+    // afterwards then arrives as the same level we already had: not an F3 press.
+    if level == before {
+        hlog("keyboard backlight back to \(["off", "low", "high"][min(max(level, 0), 2)]) (after sleep)")
+        return
     }
     hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)])")
     guard hudOn(),
@@ -1133,7 +1155,11 @@ func runDaemon() -> Never {
     // the keyboard brightness indicator window
     app.setActivationPolicy(.accessory)
     NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
-                                                      object: nil, queue: .main) { _ in lastWake = Date() }
+                                                      object: nil, queue: .main) { _ in
+        lastWake = Date()
+        // the kext's quiet window ends 5 s after the wake: check once, just after
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { syncKbdLevelAfterWake() }
+    }
     // an indicator shown right before sleep would freeze on screen (its timer
     // doesn't run asleep) and still be there after wake: hide it now
     NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification,
