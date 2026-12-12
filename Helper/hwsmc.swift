@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.30"
+let HELPER_VERSION = "1.0.31"
 
 // MARK: - Event codes (must match the kext)
 
@@ -789,6 +789,17 @@ func keyboardLevelChanged(_ level: Int) {
         hlog("keyboard backlight off (inactivity timeout, idle \(Int(idle)) s)")
         return
     }
+    // The light coming back on right after a key macOS saw is the EC waking it
+    // up (after the inactivity timeout, or off after a wake), never F3: F3
+    // itself doesn't reach macOS. This needs no remembered levels, so it
+    // can't go stale. (The kext reads the level every 0.5 s, hence 2 s.)
+    let sinceInput = min(sinceKey,
+                         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged))
+    if level > 0, before <= 0 || kbdTimedOut, sinceInput < 2 {
+        kbdTimedOut = false
+        hlog("keyboard backlight back on (typing, \(before) -> \(level), key \(String(format: "%.1f", sinceInput)) s ago)")
+        return
+    }
     if kbdTimedOut {
         kbdTimedOut = false
         if level == kbdLevelBeforeTimeout || kbdLevelBeforeTimeout < 0 {
@@ -803,7 +814,7 @@ func keyboardLevelChanged(_ level: Int) {
         hlog("keyboard backlight back to \(["off", "low", "high"][min(max(level, 0), 2)]) (after sleep)")
         return
     }
-    hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)])")
+    hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)]) (\(before) -> \(level), key \(String(format: "%.1f", sinceInput)) s ago)")
     guard hudOn(),
           !justWoke() else { return }              // the EC restores the level after sleep
     kbdHUDShownAt = Date()
