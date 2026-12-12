@@ -21,12 +21,12 @@ enum SettingsMetrics {
 }
 
 extension Color {
-    /// Group background: a light card in light mode, a slightly lifted
+    /// Group background: a faint grey tint in light mode, a slightly lifted
     /// surface in dark mode, like System Settings' grouped rows.
     static let settingsGroup = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(white: 1, alpha: 0.05)
-            : NSColor(white: 1, alpha: 0.75)
+            : NSColor(white: 0, alpha: 0.031)
     })
     static let settingsGroupBorder = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

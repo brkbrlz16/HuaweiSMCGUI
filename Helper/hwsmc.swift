@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.27"
+let HELPER_VERSION = "1.0.28"
 
 // MARK: - Event codes (must match the kext)
 
@@ -91,7 +91,8 @@ func batteryPercent() -> Int? {
 }
 
 /// PC Manager's rule: performance mode needs at least this much battery.
-/// (The firmware itself only checks that the charger is connected.)
+/// The firmware enforces it too (event 0x2A6 on the charger below 20%);
+/// the helper checks it as well, as a backup.
 let PERF_MIN_BATTERY = 20
 
 /// Ask the kext for a fresh snapshot (works with Diagnostics off too).
@@ -565,9 +566,17 @@ func handleEvent(_ code: UInt32) {
                        noteTitle: "Performance Mode Off",
                        noteText: "Your Mac is back to balanced power (up to 45 W).")
     case EV_PERF_REFUSED:
-        showPerfStatus(symbol: "powerplug", state: "Connect to power to turn on",
-                       noteTitle: "Connect to Power",
-                       noteText: "Performance mode is available only while your Mac is plugged in.")
+        // The firmware refuses on battery, and also on the charger below 20%.
+        // Pick the message by charger state so it names the real reason.
+        if powerInfo().onAC {
+            showPerfStatus(symbol: "battery.25percent", state: "Needs at least \(PERF_MIN_BATTERY)% battery",
+                           noteTitle: "Battery Too Low for Performance Mode",
+                           noteText: "Performance mode needs at least \(PERF_MIN_BATTERY)% battery.")
+        } else {
+            showPerfStatus(symbol: "powerplug", state: "Connect to power to turn on",
+                           noteTitle: "Connect to Power",
+                           noteText: "Performance mode is available only while your Mac is plugged in.")
+        }
     case EV_CHARGELIMIT_CHANGED:
         syncChargeLimitFromKext()
     case EV_FULL_STARTED:
