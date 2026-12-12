@@ -25,7 +25,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.29"
+let HELPER_VERSION = "1.0.30"
 
 // MARK: - Event codes (must match the kext)
 
@@ -745,19 +745,31 @@ var kbdLevelBeforeTimeout = -1
 /// off, and back when you type. Neither is an F3 press, so no indicator then.
 var kbdLastChange = Date.distantPast
 
+/// The level you chose, as it was when the Mac went to sleep (if the light
+/// had timed out, the level it had before). The EC lights the keyboard at
+/// high for a moment on every wake, so the level seen around a wake isn't it.
+var kbdChosenAtSleep = -1
+var kbdHUDShownAt = Date.distantPast
+
+func noteKbdLevelAtSleep() {
+    kbdChosenAtSleep = kbdTimedOut ? kbdLevelBeforeTimeout : kbdLastLevel
+}
+
 /// Once after each wake, when the kext's quiet window is over: take the level
 /// the kext saw while it was quiet (its cached value, no EC read). If the light
-/// was on before sleep and is off now, treat it like the inactivity timeout,
-/// so the light coming back when you type shows no indicator.
+/// is off now but you had it on, treat it like the inactivity timeout, so the
+/// light coming back when you type shows no indicator.
 func syncKbdLevelAfterWake() {
-    guard kbdLastChange < lastWake, let now = kextInt("kbd-backlight-level"), now != kbdLastLevel else { return }
+    guard kbdLastChange < lastWake, let now = kextInt("kbd-backlight-level") else { return }
     let before = kbdLastLevel
     kbdLastLevel = now
-    if now == 0, before > 0 {
+    if now == 0, kbdChosenAtSleep > 0 {
         kbdTimedOut = true
-        kbdLevelBeforeTimeout = before
+        kbdLevelBeforeTimeout = kbdChosenAtSleep
+    } else {
+        kbdTimedOut = false
     }
-    hlog("keyboard backlight after wake: \(before) -> \(now) (no indicator)")
+    hlog("keyboard backlight after wake: \(before) -> \(now), chosen before sleep \(kbdChosenAtSleep) (no indicator)")
 }
 
 func keyboardLevelChanged(_ level: Int) {
@@ -794,6 +806,7 @@ func keyboardLevelChanged(_ level: Int) {
     hlog("keyboard backlight \(["off", "low", "high"][min(max(level, 0), 2)])")
     guard hudOn(),
           !justWoke() else { return }              // the EC restores the level after sleep
+    kbdHUDShownAt = Date()
     KeyboardHUD.shared.show(level: level)
 }
 
@@ -1157,13 +1170,19 @@ func runDaemon() -> Never {
     NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                       object: nil, queue: .main) { _ in
         lastWake = Date()
+        // backup: an indicator that popped up in the last moments was the
+        // EC's wake flash, not you: take it away
+        if Date().timeIntervalSince(kbdHUDShownAt) < 3 { HUD.shared.hideNow() }
         // the kext's quiet window ends 5 s after the wake: check once, just after
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { syncKbdLevelAfterWake() }
     }
     // an indicator shown right before sleep would freeze on screen (its timer
     // doesn't run asleep) and still be there after wake: hide it now
     NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification,
-                                                      object: nil, queue: .main) { _ in HUD.shared.hideNow() }
+                                                      object: nil, queue: .main) { _ in
+        HUD.shared.hideNow()
+        noteKbdLevelAtSleep()
+    }
     setupNotifications()
     watchDefaultInputChanges()
     watchMic()
