@@ -6,6 +6,7 @@ System Settings pane, a background helper and the `hwsmc` command, installed
 together by **HuaweiSMC.pkg**.
 
 > Not affiliated with or endorsed by Huawei or Apple.
+<img width="996" height="1003" alt="Screenshot 2026-12-13 at 14 40 14" src="https://github.com/user-attachments/assets/5c090226-d8fd-4c85-8d87-3667ffb025b2" />
 
 ## Features
 
