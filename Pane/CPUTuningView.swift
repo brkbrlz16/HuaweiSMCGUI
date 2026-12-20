@@ -50,7 +50,7 @@ struct CPUTuningRow: View {
 
     @ViewBuilder private var subtitle: some View {
         if !model.cpuRelaySupported {
-            Text("Needs HuaweiSMC kext 0.5.0 or later")
+            Text("Needs HuaweiSMC kext 0.5.1 or later")
         } else if !model.cpuDaemonRunning {
             Text("The CPU tuning service isn't running. Reinstall HuaweiSMC.pkg.")
         } else if model.cpuNeedsKexts {

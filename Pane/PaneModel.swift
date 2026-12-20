@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.1.0"
+let PANE_VERSION = "1.1.1"
 
 final class PaneModel: NSObject, ObservableObject {
 
@@ -192,8 +192,10 @@ final class PaneModel: NSObject, ObservableObject {
         cpu = json.data(using: .utf8).flatMap { try? JSONDecoder().decode(CPUStatus.self, from: $0) }
     }
 
-    /// kext 0.5.0 or later (it relays the requests)
-    var cpuRelaySupported: Bool { kext?["cpu-requests"] != nil }
+    /// kext 0.5.1 or later (it relays the requests; 0.5.0 refused the status)
+    var cpuRelaySupported: Bool {
+        kext?["cpu-requests"] != nil && CPULimits.versionAtLeast(kextVersion, "0.5.1")
+    }
 
     var cpuDaemonRunning: Bool {
         guard let pid = cpu?.pid, pid > 0 else { return false }

@@ -206,7 +206,7 @@ CSTATE=$(echo "$CST" | grep -o '\\"state\\":\\"[a-zA-Z]*' | sed 's/.*:\\"//')
 case "$CSTATE" in
     ok) pass "AMD kexts found and usable" ;;
     noKext|noSMCAMD|oldKext) warn "AMD kexts missing or too old ($CSTATE): CPU tuning stays off" ;;
-    "") warn "no CPU tuning status yet (kext 0.5.0+ and the service are needed)" ;;
+    "") warn "no CPU tuning status yet (kext 0.5.1+ and the service are needed)" ;;
     *) warn "CPU tuning state: $CSTATE" ;;
 esac
 say "  log: /Library/Logs/hwsmc-cpud.log"

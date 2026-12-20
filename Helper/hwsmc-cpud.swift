@@ -31,7 +31,7 @@ import IOKit
 import IOKit.pwr_mgt
 import IOKit.ps
 
-let DAEMON_VERSION = "1.1.0"
+let DAEMON_VERSION = "1.1.1"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -126,13 +126,19 @@ func getProp(_ service: io_service_t, _ key: String) -> Any? {
     IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
 }
 
+var lastSetError: [String: Int32] = [:]
+
 @discardableResult
 func setKextProp(_ key: String, _ value: CFTypeRef) -> Bool {
     let svc = findHuaweiSMC()
     guard svc != 0 else { return false }
     defer { IOObjectRelease(svc) }
     let r = IORegistryEntrySetCFProperty(svc, key as CFString, value)
-    if r != KERN_SUCCESS { dlog("setting \(key) failed (\(hex(r)))") }
+    // logged once per kind of failure, not on every retry
+    if r != KERN_SUCCESS && lastSetError[key] != r {
+        dlog("setting \(key) failed (\(hex(r)))\(r == kRetNotPrivileged ? ": HuaweiSMC kext 0.5.1 or later is needed" : "")")
+    }
+    lastSetError[key] = r == KERN_SUCCESS ? nil : r
     return r == KERN_SUCCESS
 }
 
@@ -556,7 +562,14 @@ func readLive() -> CPULive? {
     return l
 }
 
+var lastLoggedState = ""
+
 func publish() {
+    let stateLine = amdState + (amdMessage.map { ": \($0)" } ?? "")
+    if stateLine != lastLoggedState {
+        dlog("AMD kexts: \(stateLine)\(info.version.isEmpty ? "" : " (AMDRyzenCPUPowerManagement \(info.version))")")
+        lastLoggedState = stateLine
+    }
     let ok = amdState == "ok"
     let caps = ok ? CPUCaps(ppt: info.apuLimit, chtc: info.chtc, boostLimit: info.boostLimit, c6: info.c6,
                             cpb: info.cpbSupported, epp: info.epp, idleLimit: info.idleRange != nil) : nil

@@ -58,7 +58,7 @@ System Settings pane, a background helper, a CPU tuning service and the
 
 ## Requirements
 
-- HuaweiSMC kext 0.5.0 or later in your OpenCore EFI (installed separately)
+- HuaweiSMC kext 0.5.1 or later in your OpenCore EFI (installed separately)
 - For CPU Tuning: AMDRyzenCPUPowerManagement and SMCAMDProcessor 3.46.0 or
   later ([DrogaBox/ryzenstatus-utils](https://github.com/DrogaBox/ryzenstatus-utils/releases))
 - macOS 26 (Tahoe)
