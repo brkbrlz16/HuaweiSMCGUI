@@ -82,6 +82,7 @@ struct CPUTuningSheet: View {
     @State private var editing: EditTarget?
     @State private var confirmDelete: String?
     @State private var notice: String?
+    @State private var threshold: Double?        // while the slider is dragged
 
     private var st: CPUStatus? { model.cpu }
     private var profiles: [CPUProfile] { st?.profiles ?? [] }
@@ -364,6 +365,28 @@ struct CPUTuningSheet: View {
 
     private var optionsSection: some View {
         Section {
+            VStack(alignment: .leading, spacing: 6) {
+                let shown = Int(threshold ?? Double(st?.idleThreshold ?? CPULimits.defaultIdleThreshold))
+                HStack {
+                    Text("Idle below")
+                    Spacer()
+                    Text(verbatim: "\(shown)% CPU load").monospacedDigit().foregroundStyle(.secondary)
+                }
+                Slider(value: Binding(get: { threshold ?? Double(st?.idleThreshold ?? CPULimits.defaultIdleThreshold) },
+                                      set: { threshold = $0 }),
+                       in: Double(CPULimits.idleThreshold.lowerBound)...Double(CPULimits.idleThreshold.upperBound),
+                       step: 1) { dragging in
+                    // sent once, when the slider is let go
+                    if !dragging, let t = threshold {
+                        model.sendCPU(CPURequest(op: "idleThreshold", value: Int(t.rounded())))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { threshold = nil }
+                    }
+                }
+                Text("The idle clock limit applies only while the average CPU load stays under this, and the GPU under 30%. Lower values cap less often (RyzenStatus' default is 25%).")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Toggle("Pause the idle clock limit in Low Power Mode", isOn: Binding(
                 get: { st?.pauseIdleInLPM ?? false },
                 set: { model.sendCPU(CPURequest(op: "pauseIdleInLPM", flag: $0)) }))
@@ -449,7 +472,7 @@ struct CPUProfileEditor: View {
                                   unit: "MHz", defaultValue: clamped(1000, r), enabled: caps.idleLimit)
                     }
                 } footer: {
-                    Text("A setting that's switched off isn't changed. The idle clock limit caps the clock after about 5 seconds under 25% load, and lifts as soon as the processor is busy.")
+                    Text("A setting that's switched off isn't changed. The idle clock limit caps the clock after about 5 seconds under the idle threshold (set in CPU Tuning), and lifts as soon as the processor is busy.")
                 }
             }
             .formStyle(.grouped)

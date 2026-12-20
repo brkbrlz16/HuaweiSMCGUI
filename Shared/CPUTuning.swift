@@ -74,7 +74,7 @@ struct CPUSelection: Codable, Equatable {
 
 /// A request from the pane, queued in the kext ("cpu-requests").
 struct CPURequest: Codable {
-    var op: String                      // apply, stop, epp, save, delete, import, pauseIdleInLPM, refresh
+    var op: String                      // apply, stop, epp, save, delete, import, pauseIdleInLPM, idleThreshold, refresh
     var kind: String? = nil
     var name: String? = nil
     var oldName: String? = nil
@@ -82,6 +82,7 @@ struct CPURequest: Codable {
     var profiles: [CPUProfile]? = nil
     var epp: Int? = nil
     var flag: Bool? = nil
+    var value: Int? = nil               // idleThreshold
 }
 
 struct CPUCaps: Codable, Equatable {
@@ -121,6 +122,8 @@ struct CPUStatus: Codable, Equatable {
     var held: String?
     var profiles: [CPUProfile]
     var pauseIdleInLPM: Bool
+    /// CPU load (%) under which the processor counts as idle (RyzenStatus' default is 25)
+    var idleThreshold: Int
     var idleRangeMHz: [Int]?
     var boostRangeMHz: [Int]?
     var failures: [String]
@@ -141,6 +144,8 @@ enum CPULimits {
     static let pptW = 5...65
     static let chtcC = 40...95
     static let boostFallbackMHz = 1000...4400
+    static let idleThreshold = 1...50
+    static let defaultIdleThreshold = 25
     static let maxNameLength = 64
     static let maxProfiles = 50
 

@@ -22,7 +22,8 @@
 //
 // The idle clock limit works like RyzenStatus' custom profile option: every
 // 1.5 s while the profile has one, the CPU is idle when the average core
-// load is under 25 % and the GPU under 30 % (not idle above 60 % GPU);
+// load is under the idle threshold (25 % unless changed in the sheet) and
+// the GPU load, smoothed as RyzenStatus does it, under 30 %;
 // after 3 idle readings in a row the CPPC max perf is capped, and any load
 // lifts it at once. A value the kext refuses 3 times is left for 5 minutes.
 
@@ -32,7 +33,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import IOKit.kext
 
-let DAEMON_VERSION = "1.1.3"
+let DAEMON_VERSION = "1.1.4"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -97,6 +98,19 @@ struct Store: Codable {
     var manualEPP: Int?
     var profiles: [CPUProfile] = []
     var pauseIdleInLPM: Bool = false
+    var idleThreshold: Int = CPULimits.defaultIdleThreshold
+
+    init() {}
+
+    /// Settings saved by an older version miss newer keys: keep what's there.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selection = try c.decodeIfPresent(CPUSelection.self, forKey: .selection)
+        manualEPP = try c.decodeIfPresent(Int.self, forKey: .manualEPP)
+        profiles = try c.decodeIfPresent([CPUProfile].self, forKey: .profiles) ?? []
+        pauseIdleInLPM = try c.decodeIfPresent(Bool.self, forKey: .pauseIdleInLPM) ?? false
+        idleThreshold = try c.decodeIfPresent(Int.self, forKey: .idleThreshold) ?? CPULimits.defaultIdleThreshold
+    }
 }
 
 var store = Store()
@@ -450,6 +464,7 @@ final class IdleLimit {
     var mayBeCapped = false
     var refusals: [Int: Int] = [:]
     var givenUpAt: [Int: Date] = [:]
+    var gpuSmoothed: Double? = nil       // percent, smoothed like RyzenStatus
 
     /// The profile's limit, when the loop should run.
     var limitMHz: Int? {
@@ -467,6 +482,7 @@ final class IdleLimit {
         prevTicks = []
         idleRuns = 0
         idle = false
+        gpuSmoothed = nil
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 1.5, repeating: 1.5, leeway: .milliseconds(200))
         t.setEventHandler { [weak self] in self?.poll() }
@@ -518,28 +534,52 @@ final class IdleLimit {
         return sum * 100 / Double(n)
     }
 
-    func gpuLoadPercent() -> Double {
+    /// The GPU load as RyzenStatus reads it: the first accelerator with
+    /// statistics, the first of these fields it has, a reading of 50 % or
+    /// more ignored while the core clock is under 100 MHz. Percent, or nil.
+    func gpuLoadRaw() -> Double? {
         var it: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) == KERN_SUCCESS else { return 0 }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(it) }
-        var best = 0.0
+        var stats: [String: Any]?
         var s = IOIteratorNext(it)
         while s != 0 {
-            if let stats = getProp(s, "PerformanceStatistics") as? [String: Any],
-               let u = stats["Device Utilization %"] as? NSNumber {
-                best = max(best, u.doubleValue)
-            }
+            if stats == nil { stats = getProp(s, "PerformanceStatistics") as? [String: Any] }
             IOObjectRelease(s)
             s = IOIteratorNext(it)
         }
-        return best
+        guard let st = stats else { return nil }
+        let clock = (st["Core Clock(MHz)"] as? NSNumber)?.doubleValue
+        for key in ["Device Utilization %", "GPU Activity(%)", "GPU Core Utilization", "GPU Busy", "Hardware Activity"] {
+            guard let raw = (st[key] as? NSNumber)?.doubleValue, raw.isFinite, raw >= 0 else { continue }
+            let percent = key.contains("%") || raw > 1 ? raw : raw * 100
+            guard percent <= 100 else { continue }
+            if percent >= 50, let c = clock, c < 100 { continue }
+            return percent
+        }
+        return nil
+    }
+
+    /// RyzenStatus' smoothing: a reading rises at most 20 points at a time
+    /// and falls off slowly, so the short gaps between bursts of drawing
+    /// (scrolling) don't count as idle.
+    func gpuLoadPercent() -> Double {
+        guard let v = gpuLoadRaw().map({ max(0, min(100, $0)) }) else { gpuSmoothed = nil; return 0 }
+        let next: Double
+        if let prev = gpuSmoothed {
+            next = v > prev ? min(v, prev + 20) : prev * 0.35 + v * 0.65
+        } else {
+            next = v >= 95 ? 0 : v
+        }
+        gpuSmoothed = next
+        return next
     }
 
     func poll() {
         guard let limit = limitMHz, let range = info.idleRange else { stop(lift: true); return }
         guard let cpu = cpuLoadPercent() else { return }
         let gpu = gpuLoadPercent()
-        let idleNow = cpu < 25 && gpu < 30
+        let idleNow = cpu < Double(store.idleThreshold) && gpu < 30
         if idleNow {
             idleRuns += 1
             if idleRuns >= 3 { idle = true }       // slow down: 3 idle readings in a row
@@ -612,6 +652,7 @@ func publish() {
                        kextVersion: info.version.isEmpty ? nil : info.version,
                        caps: caps, live: readLive(), selection: store.selection, manualEPP: store.manualEPP,
                        held: heldReason, profiles: store.profiles, pauseIdleInLPM: store.pauseIdleInLPM,
+                       idleThreshold: store.idleThreshold,
                        idleRangeMHz: info.idleRange.map { [$0.lowerBound, $0.upperBound] },
                        boostRangeMHz: ok ? [boostRange.lowerBound, boostRange.upperBound] : nil,
                        failures: failures)
@@ -716,6 +757,11 @@ func handle(_ r: CPURequest) -> Bool {
         store.pauseIdleInLPM = r.flag ?? false
         saveStore()
         idle.update()
+        return false
+    case "idleThreshold":
+        guard let v = r.value else { return false }
+        store.idleThreshold = clamp(v, CPULimits.idleThreshold)
+        saveStore()
         return false
     default:            // refresh
         return false
