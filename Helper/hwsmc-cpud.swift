@@ -73,7 +73,7 @@ enum Sel {
 func dlog(_ s: String) {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    FileHandle.standardError.kextWrite("[\(f.string(from: Date()))] \(s)\n".data(using: .utf8)!)
+    FileHandle.standardError.write("[\(f.string(from: Date()))] \(s)\n".data(using: .utf8)!)
 }
 
 func hex(_ r: Int32) -> String { "0x" + String(UInt32(bitPattern: r), radix: 16) }
@@ -823,7 +823,7 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--version" {
     exit(0)
 }
 guard getuid() == 0 else {
-    FileHandle.standardError.kextWrite("hwsmc-cpud runs as root (it is started by launchd)\n".data(using: .utf8)!)
+    FileHandle.standardError.write("hwsmc-cpud runs as root (it is started by launchd)\n".data(using: .utf8)!)
     exit(1)
 }
 
