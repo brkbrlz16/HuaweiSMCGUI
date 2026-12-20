@@ -31,7 +31,7 @@ import IOKit
 import IOKit.pwr_mgt
 import IOKit.ps
 
-let DAEMON_VERSION = "1.1.1"
+let DAEMON_VERSION = "1.1.2"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -161,6 +161,26 @@ func amdServicePresent(_ name: String) -> Bool {
     return false
 }
 
+/// SMCAMDProcessor attaches to AMDRyzenCPUPowerManagement but never calls
+/// registerService(), so a matching lookup can't find it: look among the
+/// AMD kext's children in the registry instead.
+func smcAMDProcessorPresent() -> Bool {
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AMDRyzenCPUPowerManagement"))
+    guard svc != 0 else { return false }
+    defer { IOObjectRelease(svc) }
+    var it: io_iterator_t = 0
+    guard IORegistryEntryGetChildIterator(svc, kIOServicePlane, &it) == KERN_SUCCESS else { return false }
+    defer { IOObjectRelease(it) }
+    var child = IOIteratorNext(it)
+    while child != 0 {
+        let found = IOObjectConformsTo(child, "SMCAMDProcessor") != 0
+        IOObjectRelease(child)
+        if found { return true }
+        child = IOIteratorNext(it)
+    }
+    return false
+}
+
 func openAMD() -> Bool {
     if conn != 0 { return true }
     let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AMDRyzenCPUPowerManagement"))
@@ -274,7 +294,7 @@ func ensureAMD() -> Bool {
         amdMessage = "AMDRyzenCPUPowerManagement isn't loaded."
         return false
     }
-    guard amdServicePresent("SMCAMDProcessor") else {
+    guard smcAMDProcessorPresent() else {
         amdState = "noSMCAMD"
         amdMessage = "SMCAMDProcessor isn't loaded. Install both kexts from the same release."
         return false
