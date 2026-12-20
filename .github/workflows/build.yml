@@ -29,6 +29,17 @@ jobs:
           codesign -s - -f "$APP"
           plutil -lint "$APP/Contents/Info.plist"
 
+      - name: CPU tuning service
+        run: |
+          # swiftc only runs top-level code from a file named main.swift
+          mkdir -p build/cpud "build/root/Library/Application Support/HuaweiSMC"
+          cp Helper/hwsmc-cpud.swift build/cpud/main.swift
+          swiftc -O -swift-version 5 -target x86_64-apple-macos13 \
+            build/cpud/main.swift Shared/CPUTuning.swift \
+            -o "build/root/Library/Application Support/HuaweiSMC/hwsmc-cpud" \
+            -framework IOKit
+          codesign -s - -f "build/root/Library/Application Support/HuaweiSMC/hwsmc-cpud"
+
       - name: Settings pane
         run: |
           PANE=build/root/Library/PreferencePanes/HuaweiSMC.prefPane
@@ -47,13 +58,17 @@ jobs:
             -module-name HuaweiSMCPane \
             -Xlinker -install_name -Xlinker @rpath/HuaweiSMCPane \
             -framework AppKit -framework PreferencePanes -framework SwiftUI -framework IOKit \
-            Pane/*.swift \
+            Pane/*.swift Shared/CPUTuning.swift \
             -o $PANE/Contents/MacOS/HuaweiSMCPane
           codesign -s - -f --deep $PANE
           plutil -lint $PANE/Contents/Info.plist
 
-      - name: LaunchAgent, uninstaller and check script
+      - name: LaunchAgent, LaunchDaemon, uninstaller and check script
         run: |
+          mkdir -p build/root/Library/LaunchDaemons
+          cp Helper/com.local.hwsmc.cpud.plist build/root/Library/LaunchDaemons/
+          chmod 644 build/root/Library/LaunchDaemons/com.local.hwsmc.cpud.plist
+          plutil -lint build/root/Library/LaunchDaemons/com.local.hwsmc.cpud.plist
           mkdir -p build/root/Library/LaunchAgents
           cp Helper/com.local.hwsmc.plist build/root/Library/LaunchAgents/
           chmod 644 build/root/Library/LaunchAgents/com.local.hwsmc.plist
