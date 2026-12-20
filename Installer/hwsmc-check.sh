@@ -194,6 +194,23 @@ say "  keyboard backlight timeout $(val kbd-backlight-timeout) s, performance mo
 say "  on-screen indicators $(val hud-enabled), charging sound $(val chime-enabled) (1 = on)"
 [ "$(val events-total)" != "" ] && pass "event counters available"
 
+title "CPU tuning"
+if launchctl print system/com.local.hwsmc.cpud >/dev/null 2>&1; then
+    pass "CPU tuning service (hwsmc-cpud) is loaded"
+else
+    fail "CPU tuning service isn't loaded (reinstall HuaweiSMC.pkg)"
+fi
+CST=$(ioreg -rw0 -c HuaweiSMCWMI -l | grep -o '"cpu-status" = .*' | head -n 1)
+CSTATE=$(echo "$CST" | grep -o '\\"state\\":\\"[a-zA-Z]*' | sed 's/.*:\\"//')
+[ -z "$CSTATE" ] && CSTATE=$(echo "$CST" | grep -o '"state":"[a-zA-Z]*' | sed 's/.*:"//')
+case "$CSTATE" in
+    ok) pass "AMD kexts found and usable" ;;
+    noKext|noSMCAMD|oldKext) warn "AMD kexts missing or too old ($CSTATE): CPU tuning stays off" ;;
+    "") warn "no CPU tuning status yet (kext 0.5.0+ and the service are needed)" ;;
+    *) warn "CPU tuning state: $CSTATE" ;;
+esac
+say "  log: /Library/Logs/hwsmc-cpud.log"
+
 ###############################################################################
 say ""; say "########## Part 2: keys (you press, the script checks) ##########"
 ###############################################################################

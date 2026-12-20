@@ -5,15 +5,16 @@ APPDIR="/Library/Application Support/HuaweiSMC"
 HELPER="$APPDIR/HuaweiSMC Helper.app"
 PANE="/Library/PreferencePanes/HuaweiSMC.prefPane"
 AGENT="/Library/LaunchAgents/com.local.hwsmc.plist"
+DAEMON="/Library/LaunchDaemons/com.local.hwsmc.cpud.plist"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 # The sidebar caches pane icons: make it reload ours
 touch "$PANE" "$PANE/Contents/Info.plist"
 
 # 1. Ownership and permissions
-chown -R root:wheel "$APPDIR" "$PANE" "$AGENT"
-chmod 644 "$AGENT"
-chmod 755 "$APPDIR/uninstall.sh"
+chown -R root:wheel "$APPDIR" "$PANE" "$AGENT" "$DAEMON"
+chmod 644 "$AGENT" "$DAEMON"
+chmod 755 "$APPDIR/uninstall.sh" "$APPDIR/hwsmc-cpud"
 
 # 2. Command-line tool
 mkdir -p /usr/local/bin
@@ -23,7 +24,11 @@ ln -sf "$HELPER/Contents/MacOS/hwsmc" /usr/local/bin/hwsmc
 "$LSREGISTER" -f "$HELPER" >/dev/null 2>&1
 touch "$HELPER"
 
-# 4. Start the helper for the logged-in user (other users get it at login)
+# 4. Start the CPU tuning service (root; it waits for the kexts itself)
+launchctl bootout system/com.local.hwsmc.cpud 2>/dev/null
+launchctl bootstrap system "$DAEMON"
+
+# 5. Start the helper for the logged-in user (other users get it at login)
 CU=$(stat -f%Su /dev/console)
 if [ -n "$CU" ] && [ "$CU" != "root" ] && [ "$CU" != "loginwindow" ]; then
     CUID=$(id -u "$CU")
@@ -31,6 +36,6 @@ if [ -n "$CU" ] && [ "$CU" != "root" ] && [ "$CU" != "loginwindow" ]; then
     launchctl bootstrap "gui/$CUID" "$AGENT"
 fi
 
-# 5. Reload System Settings so it picks up the new pane
+# 6. Reload System Settings so it picks up the new pane
 killall "System Settings" 2>/dev/null
 exit 0

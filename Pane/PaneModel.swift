@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.0.31"
+let PANE_VERSION = "1.1.0"
 
 final class PaneModel: NSObject, ObservableObject {
 
@@ -49,6 +49,7 @@ final class PaneModel: NSObject, ObservableObject {
     func refresh(details: Bool) {
         _ = send("HWSMC-Refresh", details ? 2 : 1, quiet: true)
         kext = Self.properties(of: "HuaweiSMCWMI")
+        readCPUStatus()
         battery = Self.properties(of: "AppleSmartBattery")
         // kext 0.4.5 passes the fork's state on: this sandboxed pane can't read the fork itself
         macOSLimit = (kext?["macos-charge-limit"] as? [String: Any])
@@ -177,6 +178,58 @@ final class PaneModel: NSObject, ObservableObject {
         var buf = [CChar](repeating: 0, count: size)
         sysctlbyname("machdep.cpu.brand_string", &buf, &size, nil, 0)
         return String(cString: buf).replacingOccurrences(of: " with Radeon Graphics", with: "")
+    }
+
+    // MARK: CPU tuning (kext 0.5.0 + the hwsmc-cpud root process)
+
+    @Published private(set) var cpu: CPUStatus?
+    private var cpuJSON = ""
+
+    private func readCPUStatus() {
+        guard let json = kext?["cpu-status"] as? String else { cpu = nil; cpuJSON = ""; return }
+        guard json != cpuJSON else { return }
+        cpuJSON = json
+        cpu = json.data(using: .utf8).flatMap { try? JSONDecoder().decode(CPUStatus.self, from: $0) }
+    }
+
+    /// kext 0.5.0 or later (it relays the requests)
+    var cpuRelaySupported: Bool { kext?["cpu-requests"] != nil }
+
+    var cpuDaemonRunning: Bool {
+        guard let pid = cpu?.pid, pid > 0 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    var cpuReady: Bool { cpuRelaySupported && cpuDaemonRunning && cpu?.state == "ok" }
+
+    /// The kexts are missing or too old: show where to get them.
+    var cpuNeedsKexts: Bool {
+        guard cpuRelaySupported, cpuDaemonRunning, let st = cpu?.state else { return false }
+        return st == "noKext" || st == "noSMCAMD" || st == "oldKext"
+    }
+
+    /// The profile in force, if any.
+    var cpuActiveProfile: CPUProfile? {
+        guard let s = cpu?.selection else { return nil }
+        switch s.kind {
+        case "preset": return CPUPreset(rawValue: s.name)?.profile
+        case "recommended": return CPURecommended.profile
+        default: return cpu?.profiles.first { $0.name == s.name }
+        }
+    }
+
+    func sendCPU(_ r: CPURequest) {
+        let svc = Self.service("HuaweiSMCWMI")
+        guard svc != 0 else { lastError = "The HuaweiSMC kext isn't loaded."; return }
+        defer { IOObjectRelease(svc) }
+        guard let d = try? JSONEncoder().encode(r), let json = String(data: d, encoding: .utf8) else { return }
+        let ret = IORegistryEntrySetCFProperty(svc, "HWSMC-CPURequest" as CFString, json as CFString)
+        if ret != KERN_SUCCESS {
+            lastError = String(format: "The kext refused this request (0x%08x).", UInt32(bitPattern: ret))
+            return
+        }
+        refreshSoon()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh(details: false) }
     }
 
     // MARK: Actions

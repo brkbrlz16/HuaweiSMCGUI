@@ -2,18 +2,17 @@
 
 The macOS side of the **[HuaweiSMC](https://github.com/brkbrlz16/HuaweiSMC)**
 kext for the **Huawei MateBook 16 (AMD Ryzen 7 5800H)** Hackintosh. It has a
-System Settings pane, a background helper and the `hwsmc` command, installed
-together by **HuaweiSMC.pkg**.
+System Settings pane, a background helper, a CPU tuning service and the
+`hwsmc` command, installed together by **HuaweiSMC.pkg**.
 
-> Not affiliated with or endorsed by Huawei or Apple.
-<img width="996" height="1003" alt="Screenshot 2026-12-13 at 14 40 14" src="https://github.com/user-attachments/assets/5c090226-d8fd-4c85-8d87-3667ffb025b2" />
+> Not affiliated with or endorsed by Huawei, Apple, AMD or RyzenStatus.
 
 ## Features
 
 **System Settings → HuaweiSMC** (bottom of the sidebar; the Huawei key opens it)
 
 - **Power**: power source, charger wattage and port, power use, performance
-  mode, firmware power limits
+  mode, firmware power limits, CPU Tuning
 - **Charging**: macOS battery management status, custom charge limit,
   Charge to Full Once, charging sound
 - **Battery Health**: maximum capacity and cycle count; ⓘ shows capacities,
@@ -23,6 +22,24 @@ together by **HuaweiSMC.pkg**.
   with Huawei PC Manager in Windows), on-screen indicators on/off
 - **About**: helper status, versions, Uninstall
 - A ? button that opens this page
+
+**CPU Tuning** (Power → CPU Tuning → Options…)
+
+- Energy Profile (EPP): Performance, Balanced Perf, Balanced Power, Power Save
+- Power presets with this laptop's values: Eco, Balance, Performance,
+  Extreme, plus *Recommended for this laptop*
+- Custom profiles: deep idle (CC6), boost (CPB), package power limit (PPT),
+  cHTC temperature limit, maximum boost clock, EPP and an idle clock limit.
+  Import and export (the file format is the same as RyzenStatus').
+- Applied again after every wake. Held while macOS Low Power Mode is on (with
+  AMDRyzenLPMEnabler loaded), set aside while
+  Huawei's performance mode is on.
+- Needs DrogaBox's **AMDRyzenCPUPowerManagement** and **SMCAMDProcessor**
+  kexts, 3.46.0 or later, installed together from the same
+  [release](https://github.com/DrogaBox/ryzenstatus-utils/releases). Without
+  them the button stays greyed out.
+- Quit RyzenStatus while using it, so the two don't change the same settings.
+  Once it works, the `-amdpnopchk` boot argument is no longer needed.
 
 **HuaweiSMC helper** (runs in the background for every user)
 
@@ -41,7 +58,9 @@ together by **HuaweiSMC.pkg**.
 
 ## Requirements
 
-- HuaweiSMC kext 0.4.10 or later in your OpenCore EFI (installed separately)
+- HuaweiSMC kext 0.5.0 or later in your OpenCore EFI (installed separately)
+- For CPU Tuning: AMDRyzenCPUPowerManagement and SMCAMDProcessor 3.46.0 or
+  later ([DrogaBox/ryzenstatus-utils](https://github.com/DrogaBox/ryzenstatus-utils/releases))
 - macOS 26 (Tahoe)
 - Recommended: [brkbrlz16/VirtualSMC](https://github.com/brkbrlz16/VirtualSMC)
   for the macOS charge limit status
@@ -81,6 +100,11 @@ Both also turn the custom charge limit off. The kext stays in your EFI.
 
 - The pane is sandboxed by System Settings, so it changes settings through the
   kext; the helper does what needs more access (Bluetooth, uninstalling).
+- The AMD kext only accepts changes from root, so CPU Tuning goes through a
+  small root process, `hwsmc-cpud` (a LaunchDaemon). It only acts on requests,
+  wakes, and Low Power Mode or performance mode changes; the idle clock limit
+  checks the load every 1.5 s, and only while the profile in force uses it.
+  Its log is `/Library/Logs/hwsmc-cpud.log`.
 - The indicators use two undocumented AppKit interfaces for their glass. If a
   macOS update breaks the look, `hwsmc kbdhud variant off` switches to the
   standard glass.
@@ -88,7 +112,7 @@ Both also turn the custom charge limit off. The kext stays in your EFI.
 
 ## Build
 
-GitHub Actions builds the helper, pane, icon and installer package on
+GitHub Actions builds the helper, CPU tuning service, pane, icon and installer package on
 `macos-26-intel` and uploads `HuaweiSMCGUI.zip`.
 
 ## License and credits

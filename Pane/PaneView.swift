@@ -14,6 +14,7 @@ struct PaneView: View {
     @State private var confirmLimit = false
     @State private var showBatteryInfo = false
     @State private var confirmUninstall = false
+    @State private var showCPUTuning = false
 
     init(model: PaneModel) {
         _model = ObservedObject(wrappedValue: model)
@@ -54,6 +55,9 @@ struct PaneView: View {
         }
         .sheet(isPresented: $showBatteryInfo) {
             BatteryInfoSheet(model: model, isPresented: $showBatteryInfo)
+        }
+        .sheet(isPresented: $showCPUTuning) {
+            CPUTuningSheet(model: model, isPresented: $showCPUTuning)
         }
     }
 
@@ -127,8 +131,22 @@ struct PaneView: View {
                     .disabled(!model.perfAllowed && !model.perfOn)
             }
             SettingsDivider()
-            SettingsRow("Processor Power Limits", value: model.limits.map { limitsText($0) } ?? "–")
+            SettingsRow("Processor Power Limits", value: model.limits.map { limitsText($0) } ?? "–",
+                        subtitle: limitsSubtitle)
+            SettingsDivider()
+            CPUTuningRow(model: model, showSheet: $showCPUTuning)
         }
+    }
+
+    /// The firmware's limits are the row's value; this line says what CPU
+    /// tuning does on top of them. Always one line, so the page keeps its height.
+    private var limitsSubtitle: String {
+        if model.perfOn { return "Set by Huawei's firmware (Performance Mode)" }
+        if model.cpuReady, let st = model.cpu {
+            if st.held == "lowPowerMode" { return "Set by Huawei's firmware; CPU Tuning is held in Low Power Mode" }
+            if let w = model.cpuActiveProfile?.pptW { return "CPU Tuning: \(w) W" }
+        }
+        return "Set by Huawei's firmware"
     }
 
     private var chargerText: String {

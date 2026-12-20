@@ -2,7 +2,7 @@
 
 HuaweiSMCGUI is written by **brkbrlz16** and released under the BSD 3-Clause
 License (see [LICENSE](LICENSE)). It contains no third-party code. It builds
-on, or learned from, the work below. None of these people or projects endorse
+on, works with, or learned from, the work below. None of these people or projects endorse
 HuaweiSMCGUI.
 
 ## Apple
@@ -39,6 +39,22 @@ HuaweiSMCGUI.
 - **[YogaSMC](https://github.com/zhen-zen/YogaSMC)** by zhen-zen: the idea of a
   settings app for a laptop's vendor kext, with a charge-limit slider.
 
+## CPU Tuning
+
+- **[AMDRyzenCPUPowerManagement and SMCAMDProcessor](https://github.com/DrogaBox/ryzenstatus-utils)**
+  by DrogaBox, based on trulyspinach's SMCAMDProcessor (BSD 3-Clause). CPU
+  Tuning talks to these kexts through their user-client interface (the
+  selectors documented in their source). They are not included here: install
+  them from DrogaBox's releases.
+- **[RyzenStatus](https://github.com/DrogaBox/ryzenstatus-utils)** by DrogaBox
+  (GPL-3.0): the model for the CPU Tuning sheet: which levers to offer, the
+  order they are applied in, how the idle clock limit decides the CPU is idle,
+  and the profile file format, which HuaweiSMC reads and writes so profiles
+  move between the two. No RyzenStatus code is used; HuaweiSMCGUI's
+  implementation is its own. RyzenStatus is a trademark of its maintainer.
+- **ZenTune**: the power-limit values of the Eco, Balance, Performance and
+  Extreme presets for H-series mobile APUs, as RyzenStatus also uses them.
+
 ## Related projects
 
 - **[HuaweiSMC](https://github.com/brkbrlz16/HuaweiSMC)**: the kext this pane
@@ -55,5 +71,6 @@ code, design and documentation. All testing on real hardware by brkbrlz16.
 ## Trademarks
 
 Huawei and MateBook are trademarks of Huawei Technologies Co., Ltd. Apple, Mac,
-macOS and SF Symbols are trademarks of Apple Inc. This project is not
-affiliated with or endorsed by Huawei or Apple.
+macOS and SF Symbols are trademarks of Apple Inc. AMD and Ryzen are
+trademarks of Advanced Micro Devices, Inc. This project is not affiliated with
+or endorsed by Huawei, Apple, AMD, DrogaBox or RyzenStatus.

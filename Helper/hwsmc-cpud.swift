@@ -1,0 +1,875 @@
+// hwsmc-cpud: HuaweiSMC's CPU tuning process (a root LaunchDaemon).
+//
+// The AMDRyzenCPUPowerManagement kext (DrogaBox) takes writes from root
+// only, and the settings pane runs sandboxed, so this process does the
+// work. The pane queues requests in the HuaweiSMC kext ("cpu-requests",
+// announced as event 0xC200); this process handles them, applies the
+// profile in force and publishes its state as "cpu-status".
+//
+// It holds one connection to the AMD kext for its whole life: the kext
+// gives the CPPC clock limits to the connection that set them, and lifts
+// them when it closes.
+//
+// When it applies:
+//   - when it starts (retrying while the kext is not ready), on a request,
+//     2 s after every wake (sleep resets the SMU's limits), and 2 s after
+//     Low Power Mode or Huawei's performance mode turns off;
+//   - never while macOS Low Power Mode is on (notify key and /dev/xcpm, the
+//     AMDRyzenLPMEnabler kext's device): the profile is held;
+//   - while Huawei's performance mode is on, the profile is set aside:
+//     boost on, no boost limit, no idle clock limit, EPP Performance,
+//     cHTC 95 °C. The firmware sets the power limit itself.
+//
+// The idle clock limit works like RyzenStatus' custom profile option: every
+// 1.5 s while the profile has one, the CPU is idle when the average core
+// load is under 25 % and the GPU under 30 % (not idle above 60 % GPU);
+// after 3 idle readings in a row the CPPC max perf is capped, and any load
+// lifts it at once. A value the kext refuses 3 times is left for 5 minutes.
+
+import Foundation
+import IOKit
+import IOKit.pwr_mgt
+import IOKit.ps
+
+let DAEMON_VERSION = "1.1.0"
+let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
+let EV_PERF_OFF: UInt32 = 0x2A0
+let EV_PERF_ON: UInt32 = 0x2A1
+let EV_CPU_REQUEST: UInt32 = 0xC200
+var eventMessageType: UInt32 = 0xE3FF_8101
+
+// IOReturn values (the C macros don't reach Swift)
+let kRetNotReady = Int32(bitPattern: 0xE00002D8)
+let kRetNotPrivileged = Int32(bitPattern: 0xE00002C1)
+let kRetUnsupported = Int32(bitPattern: 0xE00002C7)
+let kRetBadArgument = Int32(bitPattern: 0xE00002C2)
+let kRetBusy = Int32(bitPattern: 0xE00002D5)
+let kRetTimeout = Int32(bitPattern: 0xE00002D6)
+// iokit_common_msg() values
+let kMsgCanSystemSleep: UInt32 = 0xE0000270
+let kMsgSystemWillSleep: UInt32 = 0xE0000280
+let kMsgSystemHasPoweredOn: UInt32 = 0xE0000300
+
+// AMD kext selectors (AMDRyzenCPUPMUserClient)
+enum Sel {
+    static let pstateClocks: UInt32 = 1     // struct out: float MHz per P-state, [0] = P0
+    static let version: UInt32 = 8          // struct out: version string
+    static let cpbRead: UInt32 = 11         // struct out: [0] supported, [1] on
+    static let cpbWrite: UInt32 = 12
+    static let eppRead: UInt32 = 23         // [0] CPPC active, [1] EPP in force
+    static let eppWrite: UInt32 = 25
+    static let cstate: UInt32 = 34          // [2] CC6 on, [4] can be switched on, [5] forbidden
+    static let pptRead: UInt32 = 36         // PPT/TDC/EDC cache mW/mA/mA
+    static let pptWrite: UInt32 = 41
+    static let chtcRead: UInt32 = 45
+    static let chtcWrite: UInt32 = 46
+    static let c6Write: UInt32 = 61
+    static let caps: UInt32 = 62            // [0] bitmask, [4] boost limit cache MHz
+    static let boostWrite: UInt32 = 67
+    static let rangeRead: UInt32 = 68       // mechanism, lowest, lowest nonlinear, nominal, highest, min, max, in force
+    static let rangeWrite: UInt32 = 69
+}
+
+func dlog(_ s: String) {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    FileHandle.standardError.kextWrite("[\(f.string(from: Date()))] \(s)\n".data(using: .utf8)!)
+}
+
+func hex(_ r: Int32) -> String { "0x" + String(UInt32(bitPattern: r), radix: 16) }
+
+func describe(_ r: Int32) -> String {
+    switch r {
+    case kRetNotReady: return "the driver wasn't ready"
+    case kRetNotPrivileged: return "not allowed"
+    case kRetUnsupported: return "not supported by this CPU"
+    case kRetBadArgument: return "value refused"
+    case kRetBusy: return "the firmware was busy"
+    case kRetTimeout: return "the firmware didn't answer"
+    default: return "error \(hex(r))"
+    }
+}
+
+// MARK: - Store
+
+struct Store: Codable {
+    var selection: CPUSelection?
+    var manualEPP: Int?
+    var profiles: [CPUProfile] = []
+    var pauseIdleInLPM: Bool = false
+}
+
+var store = Store()
+
+func loadStore() {
+    guard let d = FileManager.default.contents(atPath: storePath),
+          let s = try? JSONDecoder().decode(Store.self, from: d) else { return }
+    store = s
+}
+
+func saveStore() {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let d = try? enc.encode(store) else { return }
+    let url = URL(fileURLWithPath: storePath)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    do { try d.write(to: url, options: .atomic) } catch { dlog("could not save settings: \(error)") }
+}
+
+// MARK: - HuaweiSMC kext
+
+func findHuaweiSMC() -> io_service_t {
+    IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HuaweiSMCWMI"))
+}
+
+func getProp(_ service: io_service_t, _ key: String) -> Any? {
+    IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+}
+
+@discardableResult
+func setKextProp(_ key: String, _ value: CFTypeRef) -> Bool {
+    let svc = findHuaweiSMC()
+    guard svc != 0 else { return false }
+    defer { IOObjectRelease(svc) }
+    let r = IORegistryEntrySetCFProperty(svc, key as CFString, value)
+    if r != KERN_SUCCESS { dlog("setting \(key) failed (\(hex(r)))") }
+    return r == KERN_SUCCESS
+}
+
+/// Huawei performance mode, as the EC holds it (refreshed first).
+func readPerfMode() -> Bool {
+    setKextProp("HWSMC-Refresh", NSNumber(value: 1))
+    let svc = findHuaweiSMC()
+    guard svc != 0 else { return false }
+    defer { IOObjectRelease(svc) }
+    return ((getProp(svc, "perf-mode") as? NSNumber)?.intValue ?? 0) == 1
+}
+
+// MARK: - AMD kext
+
+var conn: io_connect_t = 0
+
+func amdServicePresent(_ name: String) -> Bool {
+    let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name))
+    if s != 0 { IOObjectRelease(s); return true }
+    return false
+}
+
+func openAMD() -> Bool {
+    if conn != 0 { return true }
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AMDRyzenCPUPowerManagement"))
+    guard svc != 0 else { return false }
+    defer { IOObjectRelease(svc) }
+    var c: io_connect_t = 0
+    let r = IOServiceOpen(svc, mach_task_self_, 0, &c)
+    if r != KERN_SUCCESS { dlog("could not open AMDRyzenCPUPowerManagement (\(hex(r)))"); return false }
+    conn = c
+    dlog("connected to AMDRyzenCPUPowerManagement")
+    return true
+}
+
+func closeAMD() {
+    if conn != 0 { IOServiceClose(conn); conn = 0 }
+}
+
+func scalarOut(_ sel: UInt32, _ count: Int) -> [UInt64]? {
+    guard conn != 0 else { return nil }
+    var out = [UInt64](repeating: 0, count: count)
+    var n = UInt32(count)
+    let r = IOConnectCallScalarMethod(conn, sel, nil, 0, &out, &n)
+    guard r == KERN_SUCCESS else { return nil }
+    return Array(out.prefix(Int(n)))
+}
+
+func structOut(_ sel: UInt32, _ size: Int) -> [UInt8]? {
+    guard conn != 0 else { return nil }
+    var buf = [UInt8](repeating: 0, count: size)
+    var n = size
+    let r = IOConnectCallStructMethod(conn, sel, nil, 0, &buf, &n)
+    guard r == KERN_SUCCESS else { return nil }
+    return Array(buf.prefix(n))
+}
+
+func scalarIn(_ sel: UInt32, _ input: [UInt64]) -> Int32 {
+    guard conn != 0 else { return kRetNotReady }
+    var inp = input
+    var n: UInt32 = 0
+    return IOConnectCallScalarMethod(conn, sel, &inp, UInt32(inp.count), nil, &n)
+}
+
+func u64(_ b: [UInt8], _ i: Int) -> UInt64 {
+    guard b.count >= (i + 1) * 8 else { return 0 }
+    var v: UInt64 = 0
+    for k in 0..<8 { v |= UInt64(b[i * 8 + k]) << (8 * UInt64(k)) }
+    return v
+}
+
+func f32(_ b: [UInt8], _ i: Int) -> Float {
+    guard b.count >= (i + 1) * 4 else { return 0 }
+    var bits: UInt32 = 0
+    for k in 0..<4 { bits |= UInt32(b[i * 4 + k]) << (8 * UInt32(k)) }
+    return Float(bitPattern: bits)
+}
+
+struct PerfRange {
+    var lowest = 0, nominal = 0, highest = 0
+    var baseMHz = 0.0
+    var known: Bool { lowest > 0 && nominal >= lowest && highest >= nominal && baseMHz >= 400 }
+    func perf(atMost mhz: Int) -> Int {
+        let raw = (Double(mhz) * Double(nominal) / baseMHz).rounded(.down)
+        return Int(min(max(raw, Double(lowest)), Double(highest)))
+    }
+    func mhz(_ perf: Int) -> Int { Int((Double(perf) * baseMHz / Double(nominal)).rounded()) }
+}
+
+/// What the AMD kext offers, read when connecting.
+struct AMDInfo {
+    var version = ""
+    var caps: UInt64 = 0
+    var cpbSupported = false
+    var c6Possible = false
+    var range = PerfRange()
+    func has(_ bit: Int) -> Bool { caps & (1 << UInt64(bit)) != 0 }
+    var apuLimit: Bool { has(1) }
+    var chtc: Bool { has(2) }
+    var boostLimit: Bool { has(9) }
+    var c6: Bool { has(11) && c6Possible }
+    var epp: Bool { has(12) }
+    var cppcRange: Bool { has(13) && CPULimits.versionAtLeast(version, "3.41.0") }
+    var idleRange: ClosedRange<Int>? {
+        guard cppcRange, range.known else { return nil }
+        let lo = range.mhz(range.lowest), hi = range.mhz(range.nominal)
+        return hi > lo ? lo...hi : nil
+    }
+    /// The highest clock (rounded up to 100 MHz): the boost limit that limits nothing.
+    var boostMaxMHz: Int {
+        guard range.known else { return CPULimits.boostFallbackMHz.upperBound }
+        return max(CPULimits.boostFallbackMHz.upperBound, (range.mhz(range.highest) + 99) / 100 * 100)
+    }
+}
+
+var info = AMDInfo()
+/// ok, noKext, noSMCAMD, oldKext, noAccess, starting
+var amdState = "starting"
+var amdMessage: String?
+
+func readRange() {
+    if let r = scalarOut(Sel.rangeRead, 8), r.count >= 5 {
+        info.range.lowest = Int(r[1]); info.range.nominal = Int(r[3]); info.range.highest = Int(r[4])
+    }
+    if let b = structOut(Sel.pstateClocks, 32) { info.range.baseMHz = Double(f32(b, 0)) }
+}
+
+/// Connects and checks the kexts. True when writes can be tried.
+func ensureAMD() -> Bool {
+    guard amdServicePresent("AMDRyzenCPUPowerManagement") else {
+        closeAMD()
+        amdState = "noKext"
+        amdMessage = "AMDRyzenCPUPowerManagement isn't loaded."
+        return false
+    }
+    guard amdServicePresent("SMCAMDProcessor") else {
+        amdState = "noSMCAMD"
+        amdMessage = "SMCAMDProcessor isn't loaded. Install both kexts from the same release."
+        return false
+    }
+    guard openAMD() else {
+        amdState = "noAccess"
+        amdMessage = "Couldn't connect to AMDRyzenCPUPowerManagement."
+        return false
+    }
+    if info.version.isEmpty, let b = structOut(Sel.version, 64) {
+        info.version = String(decoding: b.prefix { $0 != 0 }, as: UTF8.self)
+    }
+    guard CPULimits.versionAtLeast(info.version, CPULimits.minKextVersion) else {
+        amdState = "oldKext"
+        amdMessage = "AMDRyzenCPUPowerManagement \(info.version.isEmpty ? "(unknown version)" : info.version) is too old: \(CPULimits.minKextVersion) or later is needed."
+        return false
+    }
+    if let c = scalarOut(Sel.caps, 5), !c.isEmpty { info.caps = c[0] }
+    if let b = structOut(Sel.cpbRead, 16) { info.cpbSupported = u64(b, 0) != 0 }
+    if let s = scalarOut(Sel.cstate, 6), s.count >= 6 { info.c6Possible = s[4] == 1 && s[5] == 0 }
+    if !info.range.known { readRange() }
+    amdState = "ok"
+    amdMessage = nil
+    return true
+}
+
+// MARK: - Writes
+
+var failures: [String] = []
+
+@discardableResult
+func kextWrite(_ label: String, _ sel: UInt32, _ input: [UInt64]) -> Bool {
+    for delay in [0.0, 0.25, 0.5, 1.0] {
+        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        let r = scalarIn(sel, input)
+        if r == KERN_SUCCESS { return true }
+        if r != kRetNotReady {
+            if r == kRetNotPrivileged { amdState = "noAccess"; amdMessage = "The AMD kext refused the change." }
+            failures.append("\(label): \(describe(r))")
+            dlog("\(label) \(input) failed: \(describe(r))")
+            return false
+        }
+    }
+    failures.append("\(label): the driver wasn't ready")
+    return false
+}
+
+func clamp(_ v: Int, _ r: ClosedRange<Int>) -> Int { min(max(v, r.lowerBound), r.upperBound) }
+
+var boostRange: ClosedRange<Int> { 1000...info.boostMaxMHz }
+
+/// One profile, in RyzenStatus' order: CC6, boost, power limit, cHTC,
+/// boost limit, then EPP (AMDRyzenLPMEnabler's Enforce mode treats an EPP
+/// change as "a profile was just applied", so it comes last).
+func applyProfile(_ p: CPUProfile) {
+    if let on = p.c6Idle, info.c6 { kextWrite("Deep idle", Sel.c6Write, [on ? 1 : 0]) }
+    if let on = p.cpb, info.cpbSupported { kextWrite("Boost", Sel.cpbWrite, [on ? 1 : 0]) }
+    if let w = p.pptW, info.apuLimit {
+        // APUs use PPT for STAPM/fast/slow and ignore TDC/EDC; the kext still checks them
+        kextWrite("Power limit", Sel.pptWrite, [UInt64(clamp(w, CPULimits.pptW)) * 1000, 100_000, 100_000])
+    }
+    if let c = p.chtcC, info.chtc { kextWrite("cHTC limit", Sel.chtcWrite, [UInt64(clamp(c, CPULimits.chtcC))]) }
+    if info.boostLimit {
+        if let m = p.boostLimitMHz {
+            kextWrite("Boost clock", Sel.boostWrite, [UInt64(clamp(m, boostRange))])
+        } else if let c = scalarOut(Sel.caps, 5), c.count >= 5, c[4] != 0, Int(c[4]) < info.boostMaxMHz {
+            // the kext has no "off": a profile without a limit puts the CPU's own maximum back
+            kextWrite("Boost clock", Sel.boostWrite, [UInt64(info.boostMaxMHz)])
+        }
+    }
+    if let e = p.epp, info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(clamp(e, 0...255))]) }
+}
+
+/// Huawei performance mode: undo everything a profile holds back.
+func applyPerformanceOverride() {
+    idle.stop(lift: true)
+    if info.cpbSupported { kextWrite("Boost", Sel.cpbWrite, [1]) }
+    if info.chtc { kextWrite("cHTC limit", Sel.chtcWrite, [95]) }
+    if info.boostLimit { kextWrite("Boost clock", Sel.boostWrite, [UInt64(info.boostMaxMHz)]) }
+    if info.epp { kextWrite("Energy preference", Sel.eppWrite, [0]) }
+}
+
+func selectedProfile() -> CPUProfile? {
+    guard let s = store.selection else { return nil }
+    switch s.kind {
+    case "preset": return CPUPreset(rawValue: s.name)?.profile
+    case "recommended": return CPURecommended.profile
+    case "custom": return store.profiles.first { $0.name == s.name }
+    default: return nil
+    }
+}
+
+var lpmOn = false
+var perfOn = false
+var heldReason: String? {
+    if lpmOn { return "lowPowerMode" }
+    if perfOn && (store.selection != nil || store.manualEPP != nil) { return "performanceMode" }
+    return nil
+}
+
+/// Applies what's in force now, following the Low Power Mode and
+/// performance mode rules, and publishes the result.
+func applyAll(_ reason: String) {
+    failures = []
+    guard ensureAMD() else { publish(); return }
+    if lpmOn {
+        dlog("\(reason): held while Low Power Mode is on")
+        idle.update()
+        publish()
+        return
+    }
+    if perfOn {
+        if store.selection != nil || store.manualEPP != nil {
+            dlog("\(reason): performance mode is on, profile set aside")
+            applyPerformanceOverride()
+        }
+        publish()
+        return
+    }
+    if let p = selectedProfile() {
+        dlog("\(reason): applying \(p.name)")
+        applyProfile(p)
+    }
+    if let e = store.manualEPP, info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(clamp(e, 0...255))]) }
+    if info.range.baseMHz < 400 || !info.range.known { readRange() }   // ACPI CPPC fills it after the first EPP write
+    idle.update()
+    publish()
+}
+
+// MARK: - Idle clock limit
+
+final class IdleLimit {
+    var timer: DispatchSourceTimer?
+    var prevTicks: [[UInt32]] = []
+    var idleRuns = 0
+    var idle = false
+    var applied: Int? = nil              // max perf last taken by the kext; nil = unknown
+    var mayBeCapped = false
+    var refusals: [Int: Int] = [:]
+    var givenUpAt: [Int: Date] = [:]
+
+    /// The profile's limit, when the loop should run.
+    var limitMHz: Int? {
+        guard !perfOn, !(lpmOn && store.pauseIdleInLPM), amdState == "ok", info.idleRange != nil,
+              let m = selectedProfile()?.idleClockLimitMHz, m > 0 else { return nil }
+        return m
+    }
+
+    func update() {
+        if limitMHz != nil { start() } else { stop(lift: true) }
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        prevTicks = []
+        idleRuns = 0
+        idle = false
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 1.5, repeating: 1.5, leeway: .milliseconds(200))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
+        timer = t
+        dlog("idle clock limit on")
+    }
+
+    func stop(lift: Bool) {
+        if let t = timer { t.cancel(); timer = nil; dlog("idle clock limit off") }
+        idle = false
+        idleRuns = 0
+        if lift && mayBeCapped { send(0) }
+    }
+
+    /// Wake or a kext reload: nothing written is known any more.
+    func reset() {
+        applied = nil
+        refusals = [:]
+        givenUpAt = [:]
+    }
+
+    func cpuLoadPercent() -> Double? {
+        var count: natural_t = 0
+        var infoArray: processor_info_array_t?
+        var infoCount: mach_msg_type_number_t = 0
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        guard host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &count, &infoArray, &infoCount) == KERN_SUCCESS,
+              let arr = infoArray else { return nil }
+        defer { vm_deallocate(mach_task_self_, vm_address_t(bitPattern: arr), vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.size)) }
+        let n = Int(count)
+        var now: [[UInt32]] = []
+        for i in 0..<n {
+            let base = i * Int(CPU_STATE_MAX)
+            now.append([UInt32(bitPattern: arr[base + Int(CPU_STATE_USER)]),
+                        UInt32(bitPattern: arr[base + Int(CPU_STATE_SYSTEM)]),
+                        UInt32(bitPattern: arr[base + Int(CPU_STATE_IDLE)]),
+                        UInt32(bitPattern: arr[base + Int(CPU_STATE_NICE)])])
+        }
+        defer { prevTicks = now }
+        guard prevTicks.count == n, n > 0 else { return nil }
+        var sum = 0.0
+        for i in 0..<n {
+            let d = (0..<4).map { Double(now[i][$0] &- prevTicks[i][$0]) }
+            let total = d[0] + d[1] + d[2] + d[3]
+            sum += total > 0 ? (d[0] + d[1] + d[3]) / total : 0
+        }
+        return sum * 100 / Double(n)
+    }
+
+    func gpuLoadPercent() -> Double {
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) == KERN_SUCCESS else { return 0 }
+        defer { IOObjectRelease(it) }
+        var best = 0.0
+        var s = IOIteratorNext(it)
+        while s != 0 {
+            if let stats = getProp(s, "PerformanceStatistics") as? [String: Any],
+               let u = stats["Device Utilization %"] as? NSNumber {
+                best = max(best, u.doubleValue)
+            }
+            IOObjectRelease(s)
+            s = IOIteratorNext(it)
+        }
+        return best
+    }
+
+    func poll() {
+        guard let limit = limitMHz, let range = info.idleRange else { stop(lift: true); return }
+        guard let cpu = cpuLoadPercent() else { return }
+        let gpu = gpuLoadPercent()
+        let idleNow = cpu < 25 && gpu < 30
+        if idleNow {
+            idleRuns += 1
+            if idleRuns >= 3 { idle = true }       // slow down: 3 idle readings in a row
+        } else {
+            idleRuns = 0
+            idle = false                            // speed up at once
+        }
+        var maxPerf = 0
+        if idle {
+            let perf = info.range.perf(atMost: clamp(limit, range))
+            maxPerf = perf >= info.range.highest ? 0 : perf
+        }
+        if maxPerf != applied { send(maxPerf) }
+    }
+
+    func send(_ maxPerf: Int) {
+        if let since = givenUpAt[maxPerf] {
+            if Date().timeIntervalSince(since) < 300 { return }
+            givenUpAt[maxPerf] = nil
+            refusals[maxPerf] = 0
+        }
+        if maxPerf != 0 { mayBeCapped = true }
+        let r = scalarIn(Sel.rangeWrite, [0, UInt64(maxPerf)])
+        if r == KERN_SUCCESS {
+            applied = maxPerf
+            refusals = [:]
+            if maxPerf == 0 { mayBeCapped = false }
+        } else {
+            applied = nil
+            let n = (refusals[maxPerf] ?? 0) + 1
+            refusals[maxPerf] = n
+            if n >= 3 {
+                givenUpAt[maxPerf] = Date()
+                dlog("the kext refused max perf \(maxPerf) \(n) times (\(describe(r))); trying again in 5 minutes")
+            }
+        }
+    }
+}
+
+let idle = IdleLimit()
+
+// MARK: - Status
+
+var lastStatusJSON = ""
+
+func readLive() -> CPULive? {
+    guard amdState == "ok" else { return nil }
+    var l = CPULive()
+    if let b = structOut(Sel.cpbRead, 16), u64(b, 0) != 0 { l.cpb = u64(b, 1) != 0 }
+    if let s = scalarOut(Sel.cstate, 6), s.count >= 3 { l.c6 = s[2] == 1 }
+    if let e = scalarOut(Sel.eppRead, 2), e.count >= 2 { l.cppcActive = e[0] == 1; l.epp = Int(e[1]) }
+    if let p = scalarOut(Sel.pptRead, 3), !p.isEmpty, p[0] != 0 { l.pptW = Int((p[0] + 500) / 1000) }
+    if let c = scalarOut(Sel.chtcRead, 1), !c.isEmpty, c[0] != 0 { l.chtcC = Int(c[0]) }
+    if let c = scalarOut(Sel.caps, 5), c.count >= 5, c[4] != 0 { l.boostLimitMHz = Int(c[4]) }
+    return l
+}
+
+func publish() {
+    let ok = amdState == "ok"
+    let caps = ok ? CPUCaps(ppt: info.apuLimit, chtc: info.chtc, boostLimit: info.boostLimit, c6: info.c6,
+                            cpb: info.cpbSupported, epp: info.epp, idleLimit: info.idleRange != nil) : nil
+    let st = CPUStatus(daemonVersion: DAEMON_VERSION, pid: getpid(), state: amdState, message: amdMessage,
+                       kextVersion: info.version.isEmpty ? nil : info.version,
+                       caps: caps, live: readLive(), selection: store.selection, manualEPP: store.manualEPP,
+                       held: heldReason, profiles: store.profiles, pauseIdleInLPM: store.pauseIdleInLPM,
+                       idleRangeMHz: info.idleRange.map { [$0.lowerBound, $0.upperBound] },
+                       boostRangeMHz: ok ? [boostRange.lowerBound, boostRange.upperBound] : nil,
+                       failures: failures)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.sortedKeys]
+    guard let d = try? enc.encode(st), let json = String(data: d, encoding: .utf8) else { return }
+    if json == lastStatusJSON { return }
+    if setKextProp("HWSMC-CPUStatus", json as CFString) { lastStatusJSON = json }
+}
+
+// MARK: - Requests
+
+func sanitized(_ p: CPUProfile) -> CPUProfile {
+    var q = p
+    q.name = String(p.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(CPULimits.maxNameLength))
+    if let v = q.pptW { q.pptW = clamp(v, CPULimits.pptW) }
+    if let v = q.chtcC { q.chtcC = clamp(v, CPULimits.chtcC) }
+    if let v = q.boostLimitMHz { q.boostLimitMHz = clamp(v, 400...8000) }
+    if let v = q.epp { q.epp = clamp(v, 0...255) }
+    if let v = q.idleClockLimitMHz { q.idleClockLimitMHz = v <= 0 ? nil : clamp(v, 400...8000) }
+    return q
+}
+
+func isReservedName(_ n: String) -> Bool {
+    n == CPURecommended.name || CPUPreset(rawValue: n) != nil
+}
+
+/// Handles one request; true when the profile in force may have changed.
+func handle(_ r: CPURequest) -> Bool {
+    switch r.op {
+    case "apply":
+        guard let kind = r.kind, let name = r.name else { return false }
+        let valid: Bool
+        switch kind {
+        case "preset": valid = CPUPreset(rawValue: name) != nil
+        case "recommended": valid = true
+        case "custom": valid = store.profiles.contains { $0.name == name }
+        default: valid = false
+        }
+        guard valid else { return false }
+        store.selection = CPUSelection(kind: kind, name: kind == "recommended" ? CPURecommended.name : name)
+        store.manualEPP = nil
+        saveStore()
+        return true
+    case "stop":
+        store.selection = nil
+        store.manualEPP = nil
+        saveStore()
+        idle.stop(lift: true)
+        return false
+    case "epp":
+        guard let e = r.epp else { return false }
+        store.manualEPP = clamp(e, 0...255)
+        saveStore()
+        if heldReason == nil, amdState == "ok", info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(store.manualEPP!)]) }
+        return false
+    case "save":
+        guard let p = r.profile else { return false }
+        let q = sanitized(p)
+        guard !q.name.isEmpty, !isReservedName(q.name) else { return false }
+        let old = r.oldName ?? q.name
+        var affectsSelection = store.selection?.kind == "custom" && (store.selection?.name == old || store.selection?.name == q.name)
+        if let i = store.profiles.firstIndex(where: { $0.name == old }) {
+            store.profiles[i] = q
+            // a rename onto another profile's name replaces that one
+            store.profiles = store.profiles.enumerated()
+                .filter { $0.offset == i || $0.element.name != q.name }
+                .map { $0.element }
+        } else if let i = store.profiles.firstIndex(where: { $0.name == q.name }) {
+            store.profiles[i] = q
+        } else if store.profiles.count < CPULimits.maxProfiles {
+            store.profiles.append(q)
+        } else { affectsSelection = false }
+        if affectsSelection { store.selection = CPUSelection(kind: "custom", name: q.name) }
+        saveStore()
+        return affectsSelection
+    case "delete":
+        guard let name = r.name else { return false }
+        store.profiles.removeAll { $0.name == name }
+        if store.selection?.kind == "custom" && store.selection?.name == name {
+            store.selection = nil
+            idle.stop(lift: true)
+        }
+        saveStore()
+        return false
+    case "import":
+        var changed = false
+        for p in r.profiles ?? [] {
+            var q = sanitized(p)
+            guard !q.name.isEmpty else { continue }
+            if isReservedName(q.name) { q.name = String((q.name + " (imported)").prefix(CPULimits.maxNameLength)) }
+            if let i = store.profiles.firstIndex(where: { $0.name == q.name }) {
+                store.profiles[i] = q
+                if store.selection?.kind == "custom" && store.selection?.name == q.name { changed = true }
+            } else if store.profiles.count < CPULimits.maxProfiles {
+                store.profiles.append(q)
+            }
+        }
+        saveStore()
+        return changed
+    case "pauseIdleInLPM":
+        store.pauseIdleInLPM = r.flag ?? false
+        saveStore()
+        idle.update()
+        return false
+    default:            // refresh
+        return false
+    }
+}
+
+func processRequests() {
+    let svc = findHuaweiSMC()
+    guard svc != 0 else { return }
+    let list = (getProp(svc, "cpu-requests") as? [String]) ?? []
+    IOObjectRelease(svc)
+    guard !list.isEmpty else { return }
+    var reapply = false
+    let dec = JSONDecoder()
+    for s in list {
+        guard let d = s.data(using: .utf8), let r = try? dec.decode(CPURequest.self, from: d) else {
+            dlog("ignored a request that couldn't be read")
+            continue
+        }
+        dlog("request: \(r.op)\(r.name.map { " \($0)" } ?? "")")
+        if handle(r) { reapply = true }
+    }
+    setKextProp("HWSMC-CPURequestDone", NSNumber(value: list.count))
+    if reapply {
+        applyAll("request")
+    } else {
+        failures = []
+        _ = ensureAMD()
+        idle.update()
+        publish()
+    }
+}
+
+// MARK: - Events
+
+var notifyPort: IONotificationPortRef?
+var interest: io_object_t = 0
+var rootPort: io_connect_t = 0
+var powerNotifier: io_object_t = 0
+var pendingApply: DispatchWorkItem?
+
+/// Applies after a delay; a newer request replaces an older one.
+func applyLater(_ seconds: Double, _ reason: String) {
+    pendingApply?.cancel()
+    let w = DispatchWorkItem { applyAll(reason) }
+    pendingApply = w
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+}
+
+func handleKextEvent(_ code: UInt32) {
+    switch code {
+    case EV_CPU_REQUEST:
+        processRequests()
+    case EV_PERF_ON:
+        guard !perfOn else { return }
+        perfOn = true
+        dlog("performance mode on")
+        applyAll("performance mode on")
+    case EV_PERF_OFF:
+        guard perfOn else { return }
+        perfOn = false
+        dlog("performance mode off")
+        applyLater(2, "performance mode off")       // the firmware sets its own limit first
+    default:
+        break
+    }
+}
+
+func attachToHuaweiSMC() -> Bool {
+    let svc = findHuaweiSMC()
+    guard svc != 0 else { return false }
+    defer { IOObjectRelease(svc) }
+    if let t = getProp(svc, "event-message-type") as? NSNumber { eventMessageType = t.uint32Value }
+    notifyPort = IONotificationPortCreate(kIOMainPortDefault)
+    IONotificationPortSetDispatchQueue(notifyPort, DispatchQueue.main)
+    let cb: IOServiceInterestCallback = { _, _, messageType, argument in
+        if messageType == eventMessageType {
+            handleKextEvent(UInt32(truncatingIfNeeded: UInt(bitPattern: argument)))
+        }
+    }
+    let r = IOServiceAddInterestNotification(notifyPort, svc, kIOGeneralInterest, cb, nil, &interest)
+    if r != KERN_SUCCESS { dlog("could not listen to HuaweiSMC (\(hex(r)))"); return false }
+    dlog("listening to HuaweiSMC events")
+    return true
+}
+
+func registerPower() {
+    var port: IONotificationPortRef?
+    let cb: IOServiceInterestCallback = { _, _, messageType, argument in
+        switch messageType {
+        case kMsgCanSystemSleep, kMsgSystemWillSleep:
+            IOAllowPowerChange(rootPort, Int(bitPattern: argument))
+        case kMsgSystemHasPoweredOn:
+            idle.reset()
+            perfOn = readPerfMode()                  // the firmware turns it off on sleep
+            applyLater(2, "wake")                    // sleep resets the SMU's limits
+        default:
+            break
+        }
+    }
+    rootPort = IORegisterForSystemPower(nil, &port, cb, &powerNotifier)
+    if rootPort == 0 { dlog("could not register for sleep and wake"); return }
+    IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+}
+
+/// The charger was connected or removed: the firmware may have turned
+/// performance mode off (it needs the charger). Only the AC state matters,
+/// so the battery percentage updates in between cost nothing.
+var lastOnAC: Bool?
+
+func onACNow() -> Bool {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let src = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return true }
+    return (src as String) == kIOPSACPowerValue
+}
+
+func powerSourceChanged() {
+    let ac = onACNow()
+    defer { lastOnAC = ac }
+    guard let before = lastOnAC, before != ac else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+        let now = readPerfMode()
+        guard now != perfOn else { return }
+        perfOn = now
+        dlog("performance mode \(now ? "on" : "off") (charger \(ac ? "connected" : "removed"))")
+        if now { applyAll("performance mode on") } else { applyAll("performance mode off") }
+    }
+}
+
+/// macOS Low Power Mode counts only with AMDRyzenLPMEnabler loaded: without
+/// it the setting can read as on while nothing acts on it.
+func readLPM() -> Bool {
+    ProcessInfo.processInfo.isLowPowerModeEnabled && FileManager.default.fileExists(atPath: "/dev/xcpm")
+}
+
+func lpmChanged() {
+    let now = readLPM()
+    guard now != lpmOn else { return }
+    lpmOn = now
+    dlog("Low Power Mode \(now ? "on" : "off")")
+    if now {
+        idle.update()
+        publish()
+    } else {
+        applyLater(2, "Low Power Mode off")         // the LPM kext restores its saved values first
+    }
+}
+
+// MARK: - Main
+
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--version" {
+    print(DAEMON_VERSION)
+    exit(0)
+}
+guard getuid() == 0 else {
+    FileHandle.standardError.kextWrite("hwsmc-cpud runs as root (it is started by launchd)\n".data(using: .utf8)!)
+    exit(1)
+}
+
+dlog("hwsmc-cpud \(DAEMON_VERSION) starting")
+loadStore()
+lpmOn = readLPM()
+NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil,
+                                       queue: .main) { _ in lpmChanged() }
+registerPower()
+lastOnAC = onACNow()
+if let src = IOPSNotificationCreateRunLoopSource({ _ in powerSourceChanged() }, nil)?.takeRetainedValue() {
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+}
+signal(SIGTERM, SIG_IGN)
+let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+termSource.setEventHandler {
+    idle.stop(lift: true)
+    closeAMD()
+    dlog("stopped")
+    exit(0)
+}
+termSource.resume()
+
+/// Start-up: wait for both kexts (they may still be starting), then apply.
+var startAttempts = 0
+func startUp() {
+    startAttempts += 1
+    let attached = interest != 0 || attachToHuaweiSMC()
+    if attached {
+        perfOn = readPerfMode()
+        if ensureAMD() {
+            applyAll("start")
+            processRequests()
+            return
+        }
+        publish()
+    }
+    if startAttempts < 60 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { startUp() }
+    } else {
+        dlog("giving up waiting: \(amdMessage ?? "HuaweiSMC kext not found")")
+    }
+}
+startUp()
+// The main run loop also runs the main dispatch queue; the timer keeps the
+// loop alive even if no other run loop source exists.
+let keepAlive = Timer(timeInterval: 86_400, repeats: true) { _ in }
+RunLoop.main.add(keepAlive, forMode: .default)
+CFRunLoopRun()
