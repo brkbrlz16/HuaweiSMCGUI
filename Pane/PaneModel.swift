@@ -10,7 +10,7 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-let PANE_VERSION = "1.1.2"
+let PANE_VERSION = "1.1.3"
 
 final class PaneModel: NSObject, ObservableObject {
 

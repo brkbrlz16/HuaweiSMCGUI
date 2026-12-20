@@ -30,8 +30,9 @@ import Foundation
 import IOKit
 import IOKit.pwr_mgt
 import IOKit.ps
+import IOKit.kext
 
-let DAEMON_VERSION = "1.1.2"
+let DAEMON_VERSION = "1.1.3"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -53,7 +54,6 @@ let kMsgSystemHasPoweredOn: UInt32 = 0xE0000300
 // AMD kext selectors (AMDRyzenCPUPMUserClient)
 enum Sel {
     static let pstateClocks: UInt32 = 1     // struct out: float MHz per P-state, [0] = P0
-    static let version: UInt32 = 8          // struct out: version string
     static let cpbRead: UInt32 = 11         // struct out: [0] supported, [1] on
     static let cpbWrite: UInt32 = 12
     static let eppRead: UInt32 = 23         // [0] CPPC active, [1] EPP in force
@@ -181,6 +181,15 @@ func smcAMDProcessorPresent() -> Bool {
     return false
 }
 
+/// A loaded kext's release version. The AMD kext's own version selector (8)
+/// returns an internal number ("6"), so the bundle version is read instead,
+/// as RyzenStatus does.
+func loadedKextVersion(_ bundleID: String) -> String? {
+    guard let all = KextManagerCopyLoadedKextInfo([bundleID] as CFArray, nil)?.takeRetainedValue() as? [String: Any],
+          let k = all[bundleID] as? [String: Any] else { return nil }
+    return (k["CFBundleShortVersionString"] as? String) ?? (k["CFBundleVersion"] as? String)
+}
+
 func openAMD() -> Bool {
     if conn != 0 { return true }
     let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AMDRyzenCPUPowerManagement"))
@@ -304,12 +313,18 @@ func ensureAMD() -> Bool {
         amdMessage = "Couldn't connect to AMDRyzenCPUPowerManagement."
         return false
     }
-    if info.version.isEmpty, let b = structOut(Sel.version, 64) {
-        info.version = String(decoding: b.prefix { $0 != 0 }, as: UTF8.self)
+    if info.version.isEmpty {
+        info.version = loadedKextVersion("wtf.spinach.AMDRyzenCPUPowerManagement") ?? ""
     }
     guard CPULimits.versionAtLeast(info.version, CPULimits.minKextVersion) else {
         amdState = "oldKext"
         amdMessage = "AMDRyzenCPUPowerManagement \(info.version.isEmpty ? "(unknown version)" : info.version) is too old: \(CPULimits.minKextVersion) or later is needed."
+        return false
+    }
+    // Droga: a mixed pair reads wrong values, so both must come from one release
+    if let smc = loadedKextVersion("wtf.spinach.SMCAMDProcessor"), smc != info.version {
+        amdState = "oldKext"
+        amdMessage = "AMDRyzenCPUPowerManagement \(info.version) and SMCAMDProcessor \(smc) are from different releases. Install both from the same release."
         return false
     }
     if let c = scalarOut(Sel.caps, 5), !c.isEmpty { info.caps = c[0] }
