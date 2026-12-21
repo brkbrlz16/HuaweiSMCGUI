@@ -62,8 +62,8 @@ enum CPUPreset: String, CaseIterable, Identifiable {
 
 enum CPURecommended {
     static let name = "Recommended for this laptop"
-    static let profile = CPUProfile(name: name, c6Idle: true, cpb: false, pptW: 40, chtcC: 42,
-                                    boostLimitMHz: 3800, epp: 170, idleClockLimitMHz: 600)
+    static let profile = CPUProfile(name: name, c6Idle: true, cpb: false, pptW: 40,
+                                    epp: 170, idleClockLimitMHz: 600)
 }
 
 /// Which profile is in force.
@@ -74,7 +74,8 @@ struct CPUSelection: Codable, Equatable {
 
 /// A request from the pane, queued in the kext ("cpu-requests").
 struct CPURequest: Codable {
-    var op: String                      // apply, stop, epp, save, delete, import, pauseIdleInLPM, idleThreshold, refresh
+    var op: String                      // apply, stop, epp, save, delete, import, pauseIdleInLPM,
+                                        // idleThreshold, loadThreshold, idleLimits, refresh
     var kind: String? = nil
     var name: String? = nil
     var oldName: String? = nil
@@ -82,7 +83,7 @@ struct CPURequest: Codable {
     var profiles: [CPUProfile]? = nil
     var epp: Int? = nil
     var flag: Bool? = nil
-    var value: Int? = nil               // idleThreshold
+    var value: Int? = nil               // idleThreshold, loadThreshold
 }
 
 struct CPUCaps: Codable, Equatable {
@@ -106,6 +107,19 @@ struct CPULive: Codable, Equatable {
     var boostLimitMHz: Int?
 }
 
+/// What the CPU confirmed after the last apply: each value read back from
+/// the kext, and the power limits from the SMU's own table (PM table).
+struct CPUCheck: Codable, Equatable {
+    /// Values the CPU holds as the profile asked ("Boost off", "EPP 170"...)
+    var confirmed: [String]
+    /// Values the CPU holds differently ("Power limit: asked 40 W, the firmware holds 35 W")
+    var mismatches: [String]
+    /// STAPM, fast and slow limits in W from the PM table, when it could be read
+    var pmLimitsW: [Int]?
+    /// Why the power limit couldn't be checked against the PM table, if it couldn't
+    var pmNote: String?
+}
+
 /// The root process's state, published in the kext ("cpu-status").
 struct CPUStatus: Codable, Equatable {
     var daemonVersion: String
@@ -127,6 +141,11 @@ struct CPUStatus: Codable, Equatable {
     var idleRangeMHz: [Int]?
     var boostRangeMHz: [Int]?
     var failures: [String]
+    /// CPU load (%) over which a reading counts as busy (RyzenStatus' default is 50)
+    var loadThreshold: Int? = nil
+    /// The master switch: off, no profile's idle clock limit is used
+    var idleLimitsEnabled: Bool? = nil
+    var check: CPUCheck? = nil
 }
 
 /// The profile export format (the same as RyzenStatus', so files go both ways).
@@ -144,8 +163,10 @@ enum CPULimits {
     static let pptW = 5...65
     static let chtcC = 40...95
     static let boostFallbackMHz = 1000...4400
-    static let idleThreshold = 1...50
+    static let idleThreshold = 1...99            // RyzenStatus' slider range
     static let defaultIdleThreshold = 25
+    static let loadThreshold = 1...99
+    static let defaultLoadThreshold = 50
     static let maxNameLength = 64
     static let maxProfiles = 50
 
@@ -180,16 +201,17 @@ enum CPUText {
         return eppChoices.first { $0.value == s }?.name ?? "\(e)"
     }
 
-    /// "PPT 40 W · CC6 · Boost off · EPP Balanced Power · Idle ≤ 600 MHz"
-    static func summary(_ p: CPUProfile) -> String {
+    /// "PPT 40 W · CC6 · Boost off · EPP Balanced Power · Idle ≤ 600 MHz".
+    /// With caps, only what this processor applies is listed.
+    static func summary(_ p: CPUProfile, caps: CPUCaps? = nil) -> String {
         var parts: [String] = []
-        if let w = p.pptW { parts.append("PPT \(w) W") }
-        if let c = p.c6Idle { parts.append(c ? "CC6" : "CC6 off") }
-        if let b = p.cpb { parts.append(b ? "Boost on" : "Boost off") }
-        if let t = p.chtcC { parts.append("\(t) °C") }
-        if let m = p.boostLimitMHz { parts.append("≤ \(m) MHz") }
-        if let e = p.epp { parts.append("EPP \(eppName(e))") }
-        if let i = p.idleClockLimitMHz, i > 0 { parts.append("Idle ≤ \(i) MHz") }
+        if let w = p.pptW, caps?.ppt ?? true { parts.append("PPT \(w) W") }
+        if let c = p.c6Idle, caps?.c6 ?? true { parts.append(c ? "CC6" : "CC6 off") }
+        if let b = p.cpb, caps?.cpb ?? true { parts.append(b ? "Boost on" : "Boost off") }
+        if let t = p.chtcC, caps?.chtc ?? true { parts.append("\(t) °C") }
+        if let m = p.boostLimitMHz, caps?.boostLimit ?? true { parts.append("≤ \(m) MHz") }
+        if let e = p.epp, caps?.epp ?? true { parts.append("EPP \(eppName(e))") }
+        if let i = p.idleClockLimitMHz, i > 0, caps?.idleLimit ?? true { parts.append("Idle ≤ \(i) MHz") }
         return parts.isEmpty ? "Changes nothing" : parts.joined(separator: " · ")
     }
 }

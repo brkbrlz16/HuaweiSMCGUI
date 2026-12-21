@@ -30,7 +30,21 @@ System Settings pane, a background helper, a CPU tuning service and the
   Extreme, plus *Recommended for this laptop*
 - Custom profiles: deep idle (CC6), boost (CPB), package power limit (PPT),
   cHTC temperature limit, maximum boost clock, EPP and an idle clock limit.
-  Import and export (the file format is the same as RyzenStatus').
+  Customize… on a preset makes an editable copy. Import and export (the file
+  format is the same as RyzenStatus'). Settings this processor can't use say
+  so (the Ryzen 7 5800H's firmware has no cHTC or boost clock limit).
+- Idle clock limit: RyzenStatus' own mechanism. The load is read every 1.5 s
+  (the GPU every 10 s) and each reading is idle, in between or busy; the
+  limit applies once the readings settle at idle and lifts at the first
+  busier one. "Idle below" and "Busy above" thresholds, and a switch that
+  turns every profile's limit off.
+- After every apply, each value is read back from the CPU and the power
+  limit is checked in the firmware's own table; anything different shows in
+  orange and goes into `/Library/Logs/hwsmc-cpud.log`.
+- `hwsmc cpu` (once) or `hwsmc cpu --watch` (every second) in Terminal:
+  package power and temperature, the firmware's STAPM, slow and fast limits
+  with their current values, battery draw, core clocks, load, EPP, boost,
+  CC6, the clock cap and the profile in force. It reads only while it runs.
 - Applied again after every wake. Held while macOS Low Power Mode is on (with
   AMDRyzenLPMEnabler loaded), set aside while
   Huawei's performance mode is on.

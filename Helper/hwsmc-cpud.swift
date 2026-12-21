@@ -20,12 +20,22 @@
 //     boost on, no boost limit, no idle clock limit, EPP Performance,
 //     cHTC 95 °C. The firmware sets the power limit itself.
 //
-// The idle clock limit works like RyzenStatus' custom profile option: every
-// 1.5 s while the profile has one, the CPU is idle when the average core
-// load is under the idle threshold (25 % unless changed in the sheet) and
-// the GPU load, smoothed as RyzenStatus does it, under 30 %;
-// after 3 idle readings in a row the CPPC max perf is capped, and any load
-// lifts it at once. A value the kext refuses 3 times is left for 5 minutes.
+// The idle clock limit is RyzenStatus' own mechanism (AutoEppService with a
+// custom profile's limit, its window closed). Every 1.5 s one reading:
+//   GPU > 60 %                          -> performance (GPU)
+//   CPU < idle threshold and GPU < 30 % -> eco (idle)
+//   CPU > busy threshold                -> performance
+//   GPU > 30 %                          -> balance (GPU)
+//   anything else                       -> balance
+// A higher level applies at once; a lower one after 3 lower readings in a
+// row (equal readings start the count again). The CPPC max perf is capped
+// only while the settled level is eco. The GPU load is read every 10 s and
+// smoothed as RyzenStatus does it (a rise of at most 20 points per reading,
+// a slow fall), and counts as 0 after 3 failed reads. A value the kext
+// refuses 3 times is left for 5 minutes.
+//
+// After every apply each value is read back, and the power limit is checked
+// in the SMU's own table (PM table), published as "check".
 
 import Foundation
 import IOKit
@@ -33,7 +43,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import IOKit.kext
 
-let DAEMON_VERSION = "1.1.4"
+let DAEMON_VERSION = "1.1.5"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -69,6 +79,9 @@ enum Sel {
     static let boostWrite: UInt32 = 67
     static let rangeRead: UInt32 = 68       // mechanism, lowest, lowest nonlinear, nominal, highest, min, max, in force
     static let rangeWrite: UInt32 = 69
+    static let metrics: UInt32 = 4          // struct out floats: package W, package °C, P-state, core clocks; [0] cores
+    static let pmInfo: UInt32 = 56          // [0] version, [2] size, [5] valid, [6] age ms
+    static let pmTable: UInt32 = 57         // op 1 = read a chunk at an offset, op 2 = capture now (root)
 }
 
 func dlog(_ s: String) {
@@ -99,6 +112,8 @@ struct Store: Codable {
     var profiles: [CPUProfile] = []
     var pauseIdleInLPM: Bool = false
     var idleThreshold: Int = CPULimits.defaultIdleThreshold
+    var loadThreshold: Int = CPULimits.defaultLoadThreshold
+    var idleLimitsEnabled: Bool = true
 
     init() {}
 
@@ -110,6 +125,8 @@ struct Store: Codable {
         profiles = try c.decodeIfPresent([CPUProfile].self, forKey: .profiles) ?? []
         pauseIdleInLPM = try c.decodeIfPresent(Bool.self, forKey: .pauseIdleInLPM) ?? false
         idleThreshold = try c.decodeIfPresent(Int.self, forKey: .idleThreshold) ?? CPULimits.defaultIdleThreshold
+        loadThreshold = try c.decodeIfPresent(Int.self, forKey: .loadThreshold) ?? CPULimits.defaultLoadThreshold
+        idleLimitsEnabled = try c.decodeIfPresent(Bool.self, forKey: .idleLimitsEnabled) ?? true
     }
 }
 
@@ -239,6 +256,18 @@ func structOut(_ sel: UInt32, _ size: Int) -> [UInt8]? {
     return Array(buf.prefix(n))
 }
 
+/// Scalars in, scalars and a structure out.
+func callMethod(_ sel: UInt32, _ input: [UInt64], scalars: Int, bytes: Int) -> (Int32, [UInt64], [UInt8]) {
+    guard conn != 0 else { return (kRetNotReady, [], []) }
+    var inp = input
+    var out = [UInt64](repeating: 0, count: max(scalars, 1))
+    var n = UInt32(scalars)
+    var buf = [UInt8](repeating: 0, count: max(bytes, 1))
+    var size = bytes
+    let r = IOConnectCallMethod(conn, sel, &inp, UInt32(inp.count), nil, 0, &out, &n, &buf, &size)
+    return (r, Array(out.prefix(Int(n))), Array(buf.prefix(size)))
+}
+
 func scalarIn(_ sel: UInt32, _ input: [UInt64]) -> Int32 {
     guard conn != 0 else { return kRetNotReady }
     var inp = input
@@ -354,20 +383,21 @@ func ensureAMD() -> Bool {
 
 var failures: [String] = []
 
+/// A write, tried again quietly while the driver isn't ready or the
+/// firmware is busy or doesn't answer (the LPM kext may be restoring its own
+/// values at the same moment). Anything else fails at once.
 @discardableResult
 func kextWrite(_ label: String, _ sel: UInt32, _ input: [UInt64]) -> Bool {
-    for delay in [0.0, 0.25, 0.5, 1.0] {
+    var last: Int32 = kRetNotReady
+    for delay in [0.0, 0.25, 0.5, 1.0, 2.0] {
         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-        let r = scalarIn(sel, input)
-        if r == KERN_SUCCESS { return true }
-        if r != kRetNotReady {
-            if r == kRetNotPrivileged { amdState = "noAccess"; amdMessage = "The AMD kext refused the change." }
-            failures.append("\(label): \(describe(r))")
-            dlog("\(label) \(input) failed: \(describe(r))")
-            return false
-        }
+        last = scalarIn(sel, input)
+        if last == KERN_SUCCESS { return true }
+        guard [kRetNotReady, kRetBusy, kRetTimeout].contains(last) else { break }
     }
-    failures.append("\(label): the driver wasn't ready")
+    if last == kRetNotPrivileged { amdState = "noAccess"; amdMessage = "The AMD kext refused the change." }
+    failures.append("\(label): \(describe(last))")
+    dlog("\(label) \(input) failed: \(describe(last))")
     return false
 }
 
@@ -429,6 +459,7 @@ var heldReason: String? {
 func applyAll(_ reason: String) {
     failures = []
     guard ensureAMD() else { publish(); return }
+    lastCheck = nil
     if lpmOn {
         dlog("\(reason): held while Low Power Mode is on")
         idle.update()
@@ -449,27 +480,67 @@ func applyAll(_ reason: String) {
     }
     if let e = store.manualEPP, info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(clamp(e, 0...255))]) }
     if info.range.baseMHz < 400 || !info.range.known { readRange() }   // ACPI CPPC fills it after the first EPP write
+    lastCheck = verify(selectedProfile())
+    if let c = lastCheck, c.mismatches.isEmpty, !c.confirmed.isEmpty { dlog("check: confirmed by the CPU") }
     idle.update()
     publish()
 }
 
 // MARK: - Idle clock limit
 
+/// One reading of the load, as RyzenStatus' AutoEppPolicy names it.
+enum LoadTarget {
+    case gpuPerformance, performance, gpuActive, balanced, powerSave
+
+    /// The preset level: eco 0 < balance 1 < performance 2.
+    var rank: Int {
+        switch self {
+        case .powerSave: return 0
+        case .gpuActive, .balanced: return 1
+        case .performance, .gpuPerformance: return 2
+        }
+    }
+
+    static let gpuHeavy = 60.0
+    static let gpuActive = 30.0
+    static let stepDownPolls = 3
+
+    static func of(cpu: Double, gpu: Double, idleThreshold: Double, loadThreshold: Double) -> LoadTarget {
+        if gpu > gpuHeavy { return .gpuPerformance }
+        if cpu < idleThreshold && gpu < gpuActive { return .powerSave }
+        if cpu > loadThreshold { return .performance }
+        if gpu > gpuActive { return .gpuActive }
+        return .balanced
+    }
+
+    /// Fast up, slow down: a higher or equal level applies at once (and
+    /// starts the count again); a lower one after 3 lower readings in a row.
+    static func settle(_ candidate: LoadTarget, current: LoadTarget?, pending: Int) -> (LoadTarget, Int) {
+        guard let current, candidate.rank < current.rank else { return (candidate, 0) }
+        let n = pending + 1
+        return n >= stepDownPolls ? (candidate, 0) : (current, n)
+    }
+}
+
 final class IdleLimit {
     var timer: DispatchSourceTimer?
     var prevTicks: [[UInt32]] = []
-    var idleRuns = 0
-    var idle = false
+    var settled: LoadTarget? = nil       // nil: the next reading applies as it is
+    var pending = 0
     var applied: Int? = nil              // max perf last taken by the kext; nil = unknown
     var mayBeCapped = false
     var refusals: [Int: Int] = [:]
     var givenUpAt: [Int: Date] = [:]
-    var gpuSmoothed: Double? = nil       // percent, smoothed like RyzenStatus
+    // GPU: read every 10 s like RyzenStatus with its window closed
+    static let gpuInterval: TimeInterval = 10
+    var gpuUsage: Double? = nil          // 0...1, smoothed
+    var gpuMisses = 0
+    var gpuReadAt: TimeInterval = -.infinity
 
     /// The profile's limit, when the loop should run.
     var limitMHz: Int? {
-        guard !perfOn, !(lpmOn && store.pauseIdleInLPM), amdState == "ok", info.idleRange != nil,
-              let m = selectedProfile()?.idleClockLimitMHz, m > 0 else { return nil }
+        guard store.idleLimitsEnabled, !perfOn, !(lpmOn && store.pauseIdleInLPM), amdState == "ok",
+              info.idleRange != nil, let m = selectedProfile()?.idleClockLimitMHz, m > 0 else { return nil }
         return m
     }
 
@@ -479,10 +550,14 @@ final class IdleLimit {
 
     func start() {
         guard timer == nil else { return }
+        settled = nil
+        pending = 0
         prevTicks = []
-        idleRuns = 0
-        idle = false
-        gpuSmoothed = nil
+        _ = cpuLoadPercent()                 // the first reading needs a starting point
+        gpuUsage = nil
+        gpuMisses = 0
+        gpuReadAt = -.infinity
+        sampleGPUIfDue()
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 1.5, repeating: 1.5, leeway: .milliseconds(200))
         t.setEventHandler { [weak self] in self?.poll() }
@@ -493,8 +568,8 @@ final class IdleLimit {
 
     func stop(lift: Bool) {
         if let t = timer { t.cancel(); timer = nil; dlog("idle clock limit off") }
-        idle = false
-        idleRuns = 0
+        settled = nil
+        pending = 0
         if lift && mayBeCapped { send(0) }
     }
 
@@ -503,8 +578,11 @@ final class IdleLimit {
         applied = nil
         refusals = [:]
         givenUpAt = [:]
+        settled = nil
+        pending = 0
     }
 
+    /// Average core load (%) since the last call: (user + system + nice) / total per core.
     func cpuLoadPercent() -> Double? {
         var count: natural_t = 0
         var infoArray: processor_info_array_t?
@@ -536,7 +614,7 @@ final class IdleLimit {
 
     /// The GPU load as RyzenStatus reads it: the first accelerator with
     /// statistics, the first of these fields it has, a reading of 50 % or
-    /// more ignored while the core clock is under 100 MHz. Percent, or nil.
+    /// more ignored while the core clock is under 100 MHz. 0...1, or nil.
     func gpuLoadRaw() -> Double? {
         var it: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) == KERN_SUCCESS else { return nil }
@@ -555,40 +633,46 @@ final class IdleLimit {
             let percent = key.contains("%") || raw > 1 ? raw : raw * 100
             guard percent <= 100 else { continue }
             if percent >= 50, let c = clock, c < 100 { continue }
-            return percent
+            return percent / 100
         }
         return nil
     }
 
-    /// RyzenStatus' smoothing: a reading rises at most 20 points at a time
-    /// and falls off slowly, so the short gaps between bursts of drawing
-    /// (scrolling) don't count as idle.
-    func gpuLoadPercent() -> Double {
-        guard let v = gpuLoadRaw().map({ max(0, min(100, $0)) }) else { gpuSmoothed = nil; return 0 }
-        let next: Double
-        if let prev = gpuSmoothed {
-            next = v > prev ? min(v, prev + 20) : prev * 0.35 + v * 0.65
+    /// Every 10 s: RyzenStatus' stabilizedGPUUsage (no earlier value: 95 %
+    /// or more reads as 0; a rise of at most 20 points; a fall to
+    /// 35 % old + 65 % new), and nothing after 3 failed reads in a row.
+    func sampleGPUIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - gpuReadAt >= IdleLimit.gpuInterval - 0.2 else { return }
+        gpuReadAt = now
+        if let raw = gpuLoadRaw() {
+            let v = raw.isFinite ? max(0, min(1, raw)) : 0
+            if let prev = gpuUsage {
+                let base = max(0, min(1, prev))
+                gpuUsage = v > base ? min(v, base + 0.20) : base * 0.35 + v * 0.65
+            } else {
+                gpuUsage = v >= 0.95 ? 0 : v
+            }
+            gpuMisses = 0
+        } else if gpuMisses < 3 {
+            gpuMisses += 1
         } else {
-            next = v >= 95 ? 0 : v
+            gpuUsage = nil
         }
-        gpuSmoothed = next
-        return next
     }
 
     func poll() {
         guard let limit = limitMHz, let range = info.idleRange else { stop(lift: true); return }
+        sampleGPUIfDue()
         guard let cpu = cpuLoadPercent() else { return }
-        let gpu = gpuLoadPercent()
-        let idleNow = cpu < Double(store.idleThreshold) && gpu < 30
-        if idleNow {
-            idleRuns += 1
-            if idleRuns >= 3 { idle = true }       // slow down: 3 idle readings in a row
-        } else {
-            idleRuns = 0
-            idle = false                            // speed up at once
-        }
+        let gpu = (gpuUsage ?? 0) * 100
+        let candidate = LoadTarget.of(cpu: cpu, gpu: gpu, idleThreshold: Double(store.idleThreshold),
+                                      loadThreshold: Double(store.loadThreshold))
+        let next = LoadTarget.settle(candidate, current: settled, pending: pending)
+        settled = next.0
+        pending = next.1
         var maxPerf = 0
-        if idle {
+        if settled?.rank == 0 {
             let perf = info.range.perf(atMost: clamp(limit, range))
             maxPerf = perf >= info.range.highest ? 0 : perf
         }
@@ -620,6 +704,87 @@ final class IdleLimit {
 }
 
 let idle = IdleLimit()
+
+// MARK: - Read-back
+
+/// The head of the SMU's PM table, captured now. Renoir/Cezanne tables
+/// (versions 0x37xxxx and 0x40xxxx) start with STAPM limit/value, fast
+/// limit/value, slow limit/value as 4-byte floats in W (RyzenAdj's map).
+/// Nil with the reason when it can't be read.
+func capturePMHead() -> (floats: [Float]?, note: String?) {
+    let (rc, _, _) = callMethod(Sel.pmTable, [2], scalars: 1, bytes: 0)
+    if rc != KERN_SUCCESS { return (nil, "the PM table couldn't be captured (\(describe(rc)))") }
+    guard let i = scalarOut(Sel.pmInfo, 8), i.count >= 6, i[5] == 1, i[2] >= 0x48 else {
+        return (nil, "the PM table isn't available")
+    }
+    let family = (i[0] >> 16) & 0xFF
+    guard family == 0x37 || family == 0x40 else {
+        return (nil, String(format: "PM table version %06llX isn't a Renoir/Cezanne layout", i[0]))
+    }
+    let (r, _, b) = callMethod(Sel.pmTable, [1, 0], scalars: 0, bytes: 0x48)
+    guard r == KERN_SUCCESS, b.count >= 0x48 else { return (nil, "the PM table couldn't be read (\(describe(r)))") }
+    return ((0..<18).map { f32(b, $0) }, nil)
+}
+
+var lastCheck: CPUCheck?
+
+/// Reads back what the profile (and any manual EPP) asked for.
+func verify(_ p: CPUProfile?) -> CPUCheck? {
+    guard amdState == "ok", p != nil || store.manualEPP != nil else { return nil }
+    var c = CPUCheck(confirmed: [], mismatches: [], pmLimitsW: nil, pmNote: nil)
+    func note(_ same: Bool, _ ok: String, _ bad: String) {
+        if same { c.confirmed.append(ok) } else { c.mismatches.append(bad); dlog("check: \(bad)") }
+    }
+    func onOff(_ b: Bool) -> String { b ? "on" : "off" }
+    if let want = p?.c6Idle, info.c6, let s = scalarOut(Sel.cstate, 6), s.count >= 3 {
+        let on = s[2] == 1
+        note(on == want, "Deep idle (CC6) \(onOff(want))", "Deep idle (CC6): asked \(onOff(want)), the CPU has it \(onOff(on))")
+    }
+    if let want = p?.cpb, info.cpbSupported, let b = structOut(Sel.cpbRead, 16) {
+        let on = u64(b, 1) != 0
+        note(on == want, "Boost \(onOff(want))", "Boost: asked \(onOff(want)), the CPU has it \(onOff(on))")
+    }
+    if let asked = store.manualEPP ?? p?.epp, info.epp, let e = scalarOut(Sel.eppRead, 2), e.count >= 2 {
+        let want = clamp(asked, 0...255)
+        if e[0] != 1 {
+            c.mismatches.append("EPP: CPPC isn't active, so the CPU doesn't use it")
+        } else {
+            note(Int(e[1]) == want, "EPP \(want)", "EPP: asked \(want), the CPU holds \(e[1])")
+        }
+    }
+    if let asked = p?.chtcC, info.chtc, let t = scalarOut(Sel.chtcRead, 1), !t.isEmpty {
+        let want = clamp(asked, CPULimits.chtcC)
+        note(Int(t[0]) == want, "cHTC \(want) °C", "cHTC: asked \(want) °C, the kext holds \(t[0]) °C")
+    }
+    if let asked = p?.pptW, info.apuLimit {
+        let want = clamp(asked, CPULimits.pptW)
+        let pm = capturePMHead()
+        if let f = pm.floats {
+            let limits = [f[0], f[2], f[4]]
+            if limits.allSatisfy({ $0.isFinite && $0 > 0 && $0 < 250 }) {
+                let w = limits.map { Int($0.rounded()) }
+                c.pmLimitsW = w
+                let same = w.allSatisfy { abs($0 - want) <= 1 }
+                note(same, "Power limit \(want) W (STAPM, fast and slow)",
+                     "Power limit: asked \(want) W, the firmware holds STAPM \(w[0]) W, fast \(w[1]) W, slow \(w[2]) W")
+            } else {
+                c.pmNote = "the PM table's limits didn't look right"
+            }
+        } else {
+            c.pmNote = pm.note
+        }
+        if c.pmLimitsW == nil, let k = scalarOut(Sel.pptRead, 3), !k.isEmpty {
+            let w = Int((k[0] + 500) / 1000)
+            note(w == want, "Power limit \(want) W (the driver's record)", "Power limit: asked \(want) W, the driver recorded \(w) W")
+        }
+    }
+    if !c.mismatches.isEmpty, case let (rc, _, m) = callMethod(Sel.metrics, [], scalars: 1, bytes: 67 * 4),
+       rc == KERN_SUCCESS, f32(m, 1) >= 90,
+       c.mismatches.contains(where: { $0.hasPrefix("EPP") }) {
+        c.mismatches.append("The CPU is at \(Int(f32(m, 1))) °C: the AMD kext holds EPP at Power Save while it's this hot")
+    }
+    return c
+}
 
 // MARK: - Status
 
@@ -655,7 +820,8 @@ func publish() {
                        idleThreshold: store.idleThreshold,
                        idleRangeMHz: info.idleRange.map { [$0.lowerBound, $0.upperBound] },
                        boostRangeMHz: ok ? [boostRange.lowerBound, boostRange.upperBound] : nil,
-                       failures: failures)
+                       failures: failures, loadThreshold: store.loadThreshold,
+                       idleLimitsEnabled: store.idleLimitsEnabled, check: lastCheck)
     let enc = JSONEncoder()
     enc.outputFormatting = [.sortedKeys]
     guard let d = try? enc.encode(st), let json = String(data: d, encoding: .utf8) else { return }
@@ -702,12 +868,16 @@ func handle(_ r: CPURequest) -> Bool {
         store.manualEPP = nil
         saveStore()
         idle.stop(lift: true)
+        lastCheck = nil
         return false
     case "epp":
         guard let e = r.epp else { return false }
         store.manualEPP = clamp(e, 0...255)
         saveStore()
-        if heldReason == nil, amdState == "ok", info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(store.manualEPP!)]) }
+        if heldReason == nil, amdState == "ok", info.epp {
+            kextWrite("Energy preference", Sel.eppWrite, [UInt64(store.manualEPP!)])
+            lastCheck = verify(selectedProfile())
+        }
         return false
     case "save":
         guard let p = r.profile else { return false }
@@ -762,6 +932,16 @@ func handle(_ r: CPURequest) -> Bool {
         guard let v = r.value else { return false }
         store.idleThreshold = clamp(v, CPULimits.idleThreshold)
         saveStore()
+        return false
+    case "loadThreshold":
+        guard let v = r.value else { return false }
+        store.loadThreshold = clamp(v, CPULimits.loadThreshold)
+        saveStore()
+        return false
+    case "idleLimits":
+        store.idleLimitsEnabled = r.flag ?? true
+        saveStore()
+        idle.update()
         return false
     default:            // refresh
         return false
