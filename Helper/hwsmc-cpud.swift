@@ -501,15 +501,15 @@ enum LoadTarget {
         }
     }
 
-    static let gpuHeavy = 60.0
-    static let gpuActive = 30.0
+    static let gpuHeavyLoad = 60.0          // RyzenStatus' gpuHeavyThreshold
+    static let gpuActiveLoad = 30.0         // RyzenStatus' gpuActiveThreshold
     static let stepDownPolls = 3
 
     static func of(cpu: Double, gpu: Double, idleThreshold: Double, loadThreshold: Double) -> LoadTarget {
-        if gpu > gpuHeavy { return .gpuPerformance }
-        if cpu < idleThreshold && gpu < gpuActive { return .powerSave }
+        if gpu > gpuHeavyLoad { return .gpuPerformance }
+        if cpu < idleThreshold && gpu < gpuActiveLoad { return .powerSave }
         if cpu > loadThreshold { return .performance }
-        if gpu > gpuActive { return .gpuActive }
+        if gpu > gpuActiveLoad { return .gpuActive }
         return .balanced
     }
 
