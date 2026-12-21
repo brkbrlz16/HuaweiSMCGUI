@@ -41,6 +41,13 @@ System Settings pane, a background helper, a CPU tuning service and the
 - After every apply, each value is read back from the CPU and the power
   limit is checked in the firmware's own table; anything different shows in
   orange and goes into `/Library/Logs/hwsmc-cpud.log`.
+- After sleep, Huawei's firmware holds the fast and slow power limits at 80%
+  of what's asked until the next restart. HuaweiSMC notices it in the
+  firmware's table and asks for more, so fast and slow land on the profile's
+  limit; the Now section shows when this is happening.
+- A fresh install starts with *Recommended for this laptop* and the idle
+  clock limit on (idle below 8%, busy above 85%), as soon as the AMD kexts are
+  present.
 - `hwsmc cpu` (once) or `hwsmc cpu --watch` (every second) in Terminal:
   package power and temperature, the firmware's STAPM, slow and fast limits
   with their current values, battery draw, core clocks, load, EPP, boost,

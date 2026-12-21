@@ -118,6 +118,10 @@ struct CPUCheck: Codable, Equatable {
     var pmLimitsW: [Int]?
     /// Why the power limit couldn't be checked against the PM table, if it couldn't
     var pmNote: String?
+    /// Huawei's firmware cuts the fast and slow limits after sleep (to 80 %):
+    /// the power limit actually sent (W) to make up for it, and the firmware's percentage
+    var compensatedW: Int? = nil
+    var firmwarePercent: Int? = nil
 }
 
 /// The root process's state, published in the kext ("cpu-status").
@@ -164,9 +168,9 @@ enum CPULimits {
     static let chtcC = 40...95
     static let boostFallbackMHz = 1000...4400
     static let idleThreshold = 1...99            // RyzenStatus' slider range
-    static let defaultIdleThreshold = 25
+    static let defaultIdleThreshold = 8
     static let loadThreshold = 1...99
-    static let defaultLoadThreshold = 50
+    static let defaultLoadThreshold = 85
     static let maxNameLength = 64
     static let maxProfiles = 50
 

@@ -56,7 +56,7 @@ struct CPUTuningRow: View {
         } else if model.cpuNeedsKexts {
             // built as a String first, so the link is parsed as Markdown
             let text: String = "Needs AMDRyzenCPUPowerManagement and SMCAMDProcessor " + CPULimits.minKextVersion
-                + " or later, installed together from the same release: [DrogaBox/ryzenstatus-utils]("
+                + " or later, installed together from the same release: [DrogaBox's releases page]("
                 + CPULimits.releasesURL + ")"
             Text(LocalizedStringKey(text))
         } else if let st = model.cpu, st.state != "ok" {
@@ -319,7 +319,7 @@ struct CPUTuningSheet: View {
         } header: {
             Text("Custom Profiles")
         } footer: {
-            Text("Your own combinations. A setting that's switched off isn't changed. Import reads files exported here or from RyzenStatus.")
+            Text("Your own combinations. A setting that's switched off isn't changed. Import reads profile files exported here, or by other apps that use the same format.")
         }
     }
 
@@ -327,7 +327,7 @@ struct CPUTuningSheet: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
-        panel.message = "Choose a profile file exported from HuaweiSMC or RyzenStatus."
+        panel.message = "Choose a CPU profile file to import."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard let data = try? Data(contentsOf: url) else { notice = "Couldn't read that file."; return }
         var list: [CPUProfile] = []
@@ -378,6 +378,13 @@ struct CPUTuningSheet: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let sent = c.compensatedW, let pct = c.firmwarePercent {
+                LabeledContent("After-sleep compensation") {
+                    Text("\(sent) W sent: the firmware holds fast and slow at \(pct)% until the next restart")
+                        .multilineTextAlignment(.trailing)
+                }
+                .help("After sleep, Huawei's firmware keeps the fast and slow limits at a share of what's asked. HuaweiSMC asks for more so they land on your profile's limit. A restart clears it.")
+            }
             if let w = c.pmLimitsW, w.count == 3 {
                 LabeledContent("Firmware power limits") { Text("STAPM \(w[0]) W · fast \(w[1]) W · slow \(w[2]) W") }
             } else if let n = c.pmNote {
@@ -402,7 +409,11 @@ struct CPUTuningSheet: View {
             LabeledContent("Boost") { Text(onOff(live?.cpb)) }
             LabeledContent("Deep idle (CC6)") { Text(onOff(live?.c6)) }
             LabeledContent("Power limit") {
-                Text(firmware ?? live?.pptW.map { "\($0) W" } ?? "Firmware default")
+                if firmware == nil, st?.check?.compensatedW != nil, let target = model.cpuActiveProfile?.pptW {
+                    Text("\(target) W")      // the kext records the compensated value it was sent
+                } else {
+                    Text(firmware ?? live?.pptW.map { "\($0) W" } ?? "Firmware default")
+                }
             }
             LabeledContent("cHTC limit") {
                 Text(caps?.chtc == false ? unavailable : live?.chtcC.map { "\($0) °C" } ?? "Firmware default")
@@ -456,10 +467,10 @@ struct CPUTuningSheet: View {
             Group {
                 thresholdSlider("Idle below", stored: st?.idleThreshold, fallback: CPULimits.defaultIdleThreshold,
                                 range: CPULimits.idleThreshold, drag: $idleDrag, op: "idleThreshold",
-                                help: "A reading counts as idle while the average CPU load is under this and the GPU under 30%. RyzenStatus' default is 25%.")
+                                help: "A reading counts as idle while the average CPU load is under this and the GPU under 30%. Default: \(CPULimits.defaultIdleThreshold)%.")
                 thresholdSlider("Busy above", stored: st?.loadThreshold, fallback: CPULimits.defaultLoadThreshold,
                                 range: CPULimits.loadThreshold, drag: $busyDrag, op: "loadThreshold",
-                                help: "A reading counts as busy over this, or with the GPU over 60%. After busy work the limit can come back after a single idle reading; otherwise it waits for three in a row. RyzenStatus' default is 50%.")
+                                help: "A reading counts as busy over this, or with the GPU over 60%. After busy work the limit can come back after a single idle reading; otherwise it waits for three in a row. Default: \(CPULimits.defaultLoadThreshold)%.")
                 Toggle("Pause the idle clock limit in Low Power Mode", isOn: Binding(
                     get: { st?.pauseIdleInLPM ?? false },
                     set: { model.sendCPU(CPURequest(op: "pauseIdleInLPM", flag: $0)) }))
@@ -470,7 +481,7 @@ struct CPUTuningSheet: View {
         } header: {
             Text("Idle Clock Limit")
         } footer: {
-            Text("Works like RyzenStatus: the load is read every 1.5 s (the GPU every 10 s). The limit applies once the readings have settled at idle and lifts at the first busier reading. Turned off, no profile's limit is used; each profile keeps its value. While Low Power Mode is on, nothing else is applied, and your profile comes back when it turns off. Performance Mode (Fn-P) sets profiles aside while it's on: boost on, no clock limits, Performance energy preference.")
+            Text("The load is read every 1.5 s (the GPU every 10 s). The limit applies once the readings have settled at idle and lifts at the first busier reading. Turned off, no profile's limit is used; each profile keeps its value. While Low Power Mode is on, nothing else is applied, and your profile comes back when it turns off. Performance Mode (Fn-P) sets profiles aside while it's on: boost on, no clock limits, Performance energy preference.")
         }
     }
 }

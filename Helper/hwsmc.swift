@@ -26,7 +26,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.5"
+let HELPER_VERSION = "1.1.6"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1364,7 +1364,8 @@ enum CPUMon {
         out.append("")
         if let pm = pmHead() {
             let f = pm.f
-            line("Firmware (PM table)", String(format: "version %06llX, %.1f s old", pm.version, Double(pm.ageMs) / 1000))
+            let old = pm.ageMs > 3000 ? "  (old: the kext hasn't refreshed it)" : ""
+            line("Firmware (PM table)", String(format: "version %06llX, %.1f s old", pm.version, Double(pm.ageMs) / 1000) + old)
             line("  STAPM", "\(w(f[1])) of \(w(f[0]))   long average")
             line("  Slow", "\(w(f[5])) of \(w(f[4]))   short average")
             line("  Fast", "\(w(f[3])) of \(w(f[2]))   now")
@@ -1382,7 +1383,15 @@ enum CPUMon {
         }
         if case let (_, b)? = call(11, bytes: 16), u64(b, 0) != 0 { line("Boost (CPB)", u64(b, 1) != 0 ? "on" : "off") }
         if case let (s, _)? = call(34, scalars: 6), s.count >= 3 { line("Deep idle (CC6)", s[2] == 1 ? "on" : "off") }
-        if case let (p, _)? = call(36, scalars: 3), let mw = p.first, mw > 0 { line("Power limit (kext)", "\((mw + 500) / 1000) W") }
+        let st = status()
+        let check = st?["check"] as? [String: Any]
+        if case let (p, _)? = call(36, scalars: 3), let mw = p.first, mw > 0 {
+            if let pct = check?["firmwarePercent"] as? Int {
+                line("Power limit (kext)", "\((mw + 500) / 1000) W sent: the firmware holds fast and slow at \(pct) % after sleep")
+            } else {
+                line("Power limit (kext)", "\((mw + 500) / 1000) W")
+            }
+        }
         if case let (r, _)? = call(68, scalars: 8), r.count >= 8, r[3] > 0,
            case let (_, c)? = call(1, bytes: 32) {
             let base = Double(f32(c, 0))
@@ -1396,7 +1405,7 @@ enum CPUMon {
 
         // hwsmc-cpud
         out.append("")
-        if let st = status() {
+        if let st = st {
             let sel = st["selection"] as? [String: Any]
             line("Profile", (sel?["name"] as? String) ?? "none")
             if let h = st["held"] as? String {
@@ -1406,7 +1415,7 @@ enum CPUMon {
             line("Idle clock limits", enabled
                  ? "on: idle under \((st["idleThreshold"] as? Int) ?? 25) %, busy over \((st["loadThreshold"] as? Int) ?? 50) %"
                  : "off")
-            if let c = st["check"] as? [String: Any] {
+            if let c = check {
                 let bad = (c["mismatches"] as? [String]) ?? []
                 let ok = (c["confirmed"] as? [String]) ?? []
                 if bad.isEmpty && !ok.isEmpty { line("Last apply", "confirmed by the CPU (\(ok.joined(separator: ", ")))") }
@@ -1431,6 +1440,12 @@ enum CPUMon {
         _ = call(56, scalars: 8)
         _ = loads()
         Thread.sleep(forTimeInterval: 1.1)
+        // wait (up to about 3 s more) for a PM table the kext captured just now
+        for _ in 0..<12 {
+            guard case let (i, _)? = call(56, scalars: 8), i.count >= 7, i[5] == 1 else { break }
+            if i[6] < 1500 { break }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
         if !watch {
             print(frame())
             exit(0)

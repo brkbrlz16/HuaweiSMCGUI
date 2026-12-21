@@ -43,7 +43,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import IOKit.kext
 
-let DAEMON_VERSION = "1.1.5"
+let DAEMON_VERSION = "1.1.6"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -107,7 +107,8 @@ func describe(_ r: Int32) -> String {
 // MARK: - Store
 
 struct Store: Codable {
-    var selection: CPUSelection?
+    /// A fresh install starts with the profile recommended for this laptop
+    var selection: CPUSelection? = CPUSelection(kind: "recommended", name: CPURecommended.name)
     var manualEPP: Int?
     var profiles: [CPUProfile] = []
     var pauseIdleInLPM: Bool = false
@@ -133,8 +134,12 @@ struct Store: Codable {
 var store = Store()
 
 func loadStore() {
-    guard let d = FileManager.default.contents(atPath: storePath),
-          let s = try? JSONDecoder().decode(Store.self, from: d) else { return }
+    guard let d = FileManager.default.contents(atPath: storePath) else {
+        dlog("no saved settings: starting with \(CPURecommended.name)")
+        saveStore()
+        return
+    }
+    guard let s = try? JSONDecoder().decode(Store.self, from: d) else { return }
     store = s
 }
 
@@ -460,6 +465,7 @@ func applyAll(_ reason: String) {
     failures = []
     guard ensureAMD() else { publish(); return }
     lastCheck = nil
+    pptCompensation = nil
     if lpmOn {
         dlog("\(reason): held while Low Power Mode is on")
         idle.update()
@@ -480,6 +486,7 @@ func applyAll(_ reason: String) {
     }
     if let e = store.manualEPP, info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(clamp(e, 0...255))]) }
     if info.range.baseMHz < 400 || !info.range.known { readRange() }   // ACPI CPPC fills it after the first EPP write
+    compensatePPT(selectedProfile())
     lastCheck = verify(selectedProfile())
     if let c = lastCheck, c.mismatches.isEmpty, !c.confirmed.isEmpty { dlog("check: confirmed by the CPU") }
     idle.update()
@@ -501,8 +508,8 @@ enum LoadTarget {
         }
     }
 
-    static let gpuHeavyLoad = 60.0          // RyzenStatus' gpuHeavyThreshold
-    static let gpuActiveLoad = 30.0         // RyzenStatus' gpuActiveThreshold
+    static let gpuHeavyLoad = 60.0
+    static let gpuActiveLoad = 30.0
     static let stepDownPolls = 3
 
     static func of(cpu: Double, gpu: Double, idleThreshold: Double, loadThreshold: Double) -> LoadTarget {
@@ -712,7 +719,13 @@ let idle = IdleLimit()
 /// limit/value, slow limit/value as 4-byte floats in W (RyzenAdj's map).
 /// Nil with the reason when it can't be read.
 func capturePMHead() -> (floats: [Float]?, note: String?) {
-    let (rc, _, _) = callMethod(Sel.pmTable, [2], scalars: 1, bytes: 0)
+    // right after a wake or a write the firmware may not answer at once
+    var rc: Int32 = KERN_SUCCESS
+    for attempt in 0..<5 {
+        if attempt > 0 { Thread.sleep(forTimeInterval: 0.3) }
+        rc = callMethod(Sel.pmTable, [2], scalars: 1, bytes: 0).0
+        if rc == KERN_SUCCESS { break }
+    }
     if rc != KERN_SUCCESS { return (nil, "the PM table couldn't be captured (\(describe(rc)))") }
     guard let i = scalarOut(Sel.pmInfo, 8), i.count >= 6, i[5] == 1, i[2] >= 0x48 else {
         return (nil, "the PM table isn't available")
@@ -727,6 +740,32 @@ func capturePMHead() -> (floats: [Float]?, note: String?) {
 }
 
 var lastCheck: CPUCheck?
+
+/// The power limit sent to make up for the firmware's cut, and its percentage.
+var pptCompensation: (sentMW: Int, percent: Int)?
+
+/// After sleep Huawei's firmware holds the fast and slow limits at a fixed
+/// share (80 %) of what's asked, until the next restart. When the PM table
+/// shows that, ask for target / share so fast and slow land on the target
+/// (STAPM then sits above it, which changes nothing: the slow limit keeps
+/// the power under the target long before STAPM's long average gets there).
+/// Nothing is sent when the firmware takes the limit as it is.
+func compensatePPT(_ p: CPUProfile?) {
+    pptCompensation = nil
+    guard let asked = p?.pptW, info.apuLimit, let f = capturePMHead().floats else { return }
+    let want = Double(clamp(asked, CPULimits.pptW))
+    let stapm = Double(f[0]), low = Double(min(f[2], f[4]))
+    guard stapm.isFinite, low.isFinite, stapm > 0, low > 0, stapm < 250,
+          abs(stapm - want) <= 1, low < want - 1 else { return }
+    let share = low / stapm
+    guard share >= 0.6, share <= 0.97 else { return }
+    let mw = min(Int((want * 1000 / share).rounded()), 110_000)
+    let pct = Int((share * 100).rounded())
+    dlog("the firmware holds fast and slow at \(pct) % (\(Int(low.rounded())) W): sending \(mw / 1000) W for \(Int(want)) W")
+    if kextWrite("Power limit", Sel.pptWrite, [UInt64(mw), 100_000, 100_000]) {
+        pptCompensation = (mw, pct)
+    }
+}
 
 /// Reads back what the profile (and any manual EPP) asked for.
 func verify(_ p: CPUProfile?) -> CPUCheck? {
@@ -764,9 +803,18 @@ func verify(_ p: CPUProfile?) -> CPUCheck? {
             if limits.allSatisfy({ $0.isFinite && $0 > 0 && $0 < 250 }) {
                 let w = limits.map { Int($0.rounded()) }
                 c.pmLimitsW = w
-                let same = w.allSatisfy { abs($0 - want) <= 1 }
-                note(same, "Power limit \(want) W (STAPM, fast and slow)",
-                     "Power limit: asked \(want) W, the firmware holds STAPM \(w[0]) W, fast \(w[1]) W, slow \(w[2]) W")
+                if let comp = pptCompensation {
+                    let sent = Int((Double(comp.sentMW) / 1000).rounded())
+                    c.compensatedW = sent
+                    c.firmwarePercent = comp.percent
+                    let same = abs(w[1] - want) <= 1 && abs(w[2] - want) <= 1
+                    note(same, "Power limit \(want) W (fast and slow; \(sent) W sent for the firmware's \(comp.percent) % after sleep)",
+                         "Power limit: asked \(want) W, sent \(sent) W for the firmware's \(comp.percent) % after sleep, it holds fast \(w[1]) W, slow \(w[2]) W")
+                } else {
+                    let same = w.allSatisfy { abs($0 - want) <= 1 }
+                    note(same, "Power limit \(want) W (STAPM, fast and slow)",
+                         "Power limit: asked \(want) W, the firmware holds STAPM \(w[0]) W, fast \(w[1]) W, slow \(w[2]) W")
+                }
             } else {
                 c.pmNote = "the PM table's limits didn't look right"
             }
