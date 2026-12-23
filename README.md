@@ -41,6 +41,9 @@ System Settings pane, a background helper, a CPU tuning service and the
 - After every apply, each value is read back from the CPU and the power
   limit is checked in the firmware's own table; anything different shows in
   orange and goes into `/Library/Logs/hwsmc-cpud.log`.
+  While the AMD kext's heat guard holds EPP at Power Save (over 95 °C until
+  under 85 °C, usual right after a cold start), the pane says so in grey and
+  checks again every 30 seconds until your EPP is back.
 - After sleep, Huawei's firmware holds the fast and slow power limits at 80%
   of what's asked until the next restart. HuaweiSMC notices it in the
   firmware's table and asks for more, so fast and slow land on the profile's

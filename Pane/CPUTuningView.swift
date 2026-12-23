@@ -160,7 +160,8 @@ struct CPUTuningSheet: View {
     // MARK: Energy profile
 
     private var eppBinding: Binding<Int> {
-        Binding(get: { CPUText.snapEPP(st?.manualEPP ?? st?.live?.epp ?? 170) },
+        // while heat holds EPP at Power Save, show the choice that comes back
+        Binding(get: { CPUText.snapEPP(st?.manualEPP ?? st?.check?.eppWaiting ?? st?.live?.epp ?? 170) },
                 set: { model.sendCPU(CPURequest(op: "epp", epp: $0)) })
     }
 
@@ -202,6 +203,10 @@ struct CPUTuningSheet: View {
 
     /// A copy of a preset as a new custom profile, without what this processor can't apply.
     private func customize(_ profile: CPUProfile) {
+        guard profiles.count < CPULimits.maxProfiles else {
+            notice = "HuaweiSMC keeps up to \(CPULimits.maxProfiles) custom profiles. Delete some first."
+            return
+        }
         var q = profile
         q.name = uniqueName("\(profile.name) (custom)")
         if let caps = st?.caps {
@@ -311,6 +316,7 @@ struct CPUTuningSheet: View {
                                                              epp: 170),
                                          oldName: nil)
                 }
+                .disabled(profiles.count >= CPULimits.maxProfiles)
                 Button("Import…") { importProfiles() }
                 Button("Export…") { exportProfiles() }
                     .disabled(profiles.isEmpty)
@@ -338,6 +344,11 @@ struct CPUTuningSheet: View {
         }
         list = list.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
         guard !list.isEmpty else { notice = "This file has no profiles HuaweiSMC can read."; return }
+        let new = Set(list.map(\.name)).subtracting(profiles.map(\.name)).count
+        guard profiles.count + new <= CPULimits.maxProfiles else {
+            notice = "HuaweiSMC keeps up to \(CPULimits.maxProfiles) custom profiles. Delete some first."
+            return
+        }
         // a few per request: each request is limited in size
         for start in stride(from: 0, to: list.count, by: 8) {
             model.sendCPU(CPURequest(op: "import", profiles: Array(list[start..<min(start + 8, list.count)])))
@@ -367,7 +378,7 @@ struct CPUTuningSheet: View {
 
     @ViewBuilder private var checkRows: some View {
         if let c = st?.check {
-            if c.mismatches.isEmpty && !c.confirmed.isEmpty {
+            if c.mismatches.isEmpty && c.eppHeldAtC == nil && !c.confirmed.isEmpty {
                 Label("Confirmed by the CPU", systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
                     .help(c.confirmed.joined(separator: "\n"))
@@ -378,12 +389,12 @@ struct CPUTuningSheet: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let sent = c.compensatedW, let pct = c.firmwarePercent {
-                LabeledContent("After-sleep compensation") {
-                    Text("\(sent) W sent: the firmware holds fast and slow at \(pct)% until the next restart")
-                        .multilineTextAlignment(.trailing)
-                }
-                .help("After sleep, Huawei's firmware keeps the fast and slow limits at a share of what's asked. HuaweiSMC asks for more so they land on your profile's limit. A restart clears it.")
+            if let t = c.eppHeldAtC, let e = c.eppWaiting {
+                Label("The CPU was at \(t) °C, so EPP is held at Power Save. \(CPUText.eppName(e)) (\(e)) comes back by itself once it cools below 85 °C.",
+                      systemImage: "thermometer.medium")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let w = c.pmLimitsW, w.count == 3 {
                 LabeledContent("Firmware power limits") { Text("STAPM \(w[0]) W · fast \(w[1]) W · slow \(w[2]) W") }
@@ -402,6 +413,13 @@ struct CPUTuningSheet: View {
         let unavailable = "Not available on this processor"
         return Section {
             checkRows
+            if firmware == nil, let sent = live?.pptSentW, let pct = live?.firmwarePercent {
+                LabeledContent("After-sleep compensation") {
+                    Text("\(sent) W sent: the firmware holds fast and slow at \(pct)% until the next restart")
+                        .multilineTextAlignment(.trailing)
+                }
+                .help("After sleep, Huawei's firmware keeps the fast and slow limits at a share of what's asked. HuaweiSMC asks for more so they land on your profile's limit. A restart clears it.")
+            }
             LabeledContent("Energy preference") {
                 Text(live?.epp.map { "\(CPUText.eppName($0)) (\($0)/255)" } ?? "–")
             }
@@ -409,11 +427,7 @@ struct CPUTuningSheet: View {
             LabeledContent("Boost") { Text(onOff(live?.cpb)) }
             LabeledContent("Deep idle (CC6)") { Text(onOff(live?.c6)) }
             LabeledContent("Power limit") {
-                if firmware == nil, st?.check?.compensatedW != nil, let target = model.cpuActiveProfile?.pptW {
-                    Text("\(target) W")      // the kext records the compensated value it was sent
-                } else {
-                    Text(firmware ?? live?.pptW.map { "\($0) W" } ?? "Firmware default")
-                }
+                Text(firmware ?? live?.pptW.map { "\($0) W" } ?? "Firmware default")
             }
             LabeledContent("cHTC limit") {
                 Text(caps?.chtc == false ? unavailable : live?.chtcC.map { "\($0) °C" } ?? "Firmware default")
@@ -425,7 +439,7 @@ struct CPUTuningSheet: View {
         } header: {
             Text("Now")
         } footer: {
-            Text("After every apply each value is read back from the CPU, and the power limit from the firmware's own table. Run hwsmc cpu in Terminal for power draw and clocks.")
+            Text("After every apply, each value is read back from the CPU, and the power limit from the firmware's own table. Run hwsmc cpu in Terminal for power draw and clocks.")
         }
     }
 
@@ -435,7 +449,7 @@ struct CPUTuningSheet: View {
     private func thresholdSlider(_ title: String, stored: Int?, fallback: Int, range: ClosedRange<Int>,
                                  drag: Binding<Double?>, op: String, help: String) -> some View {
         let current = Double(stored ?? fallback)
-        let shown = Int(drag.wrappedValue ?? current)
+        let shown = Int((drag.wrappedValue ?? current).rounded())
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
@@ -446,7 +460,10 @@ struct CPUTuningSheet: View {
                    in: Double(range.lowerBound)...Double(range.upperBound), step: 1) { dragging in
                 if !dragging, let t = drag.wrappedValue {
                     model.sendCPU(CPURequest(op: op, value: Int(t.rounded())))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { drag.wrappedValue = nil }
+                    // back to the stored value once it's in, unless it was moved again
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        if drag.wrappedValue == t { drag.wrappedValue = nil }
+                    }
                 }
             }
             Text(help)

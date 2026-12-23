@@ -102,9 +102,15 @@ struct CPULive: Codable, Equatable {
     var c6: Bool?
     var cppcActive: Bool?
     var epp: Int?
+    /// The power limit in force. When it's compensated (below), the profile's
+    /// own limit, which is what the fast and slow limits land on.
     var pptW: Int?
     var chtcC: Int?
     var boostLimitMHz: Int?
+    /// Huawei's firmware cuts the fast and slow limits after sleep (to 80 %):
+    /// the power limit actually sent (W) to make up for it, and the firmware's percentage
+    var pptSentW: Int? = nil
+    var firmwarePercent: Int? = nil
 }
 
 /// What the CPU confirmed after the last apply: each value read back from
@@ -118,10 +124,11 @@ struct CPUCheck: Codable, Equatable {
     var pmLimitsW: [Int]?
     /// Why the power limit couldn't be checked against the PM table, if it couldn't
     var pmNote: String?
-    /// Huawei's firmware cuts the fast and slow limits after sleep (to 80 %):
-    /// the power limit actually sent (W) to make up for it, and the firmware's percentage
-    var compensatedW: Int? = nil
-    var firmwarePercent: Int? = nil
+    /// The AMD kext's heat guard holds EPP at Power Save (over 95 °C until
+    /// under 85 °C): the temperature at the last check, and the EPP that
+    /// comes back by itself
+    var eppHeldAtC: Int? = nil
+    var eppWaiting: Int? = nil
 }
 
 /// The root process's state, published in the kext ("cpu-status").
@@ -140,12 +147,12 @@ struct CPUStatus: Codable, Equatable {
     var held: String?
     var profiles: [CPUProfile]
     var pauseIdleInLPM: Bool
-    /// CPU load (%) under which the processor counts as idle (RyzenStatus' default is 25)
+    /// CPU load (%) under which the processor counts as idle (8 unless changed)
     var idleThreshold: Int
     var idleRangeMHz: [Int]?
     var boostRangeMHz: [Int]?
     var failures: [String]
-    /// CPU load (%) over which a reading counts as busy (RyzenStatus' default is 50)
+    /// CPU load (%) over which a reading counts as busy (85 unless changed)
     var loadThreshold: Int? = nil
     /// The master switch: off, no profile's idle clock limit is used
     var idleLimitsEnabled: Bool? = nil

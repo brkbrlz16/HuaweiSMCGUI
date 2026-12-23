@@ -26,7 +26,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.6"
+let HELPER_VERSION = "1.1.7"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1386,7 +1386,8 @@ enum CPUMon {
         let st = status()
         let check = st?["check"] as? [String: Any]
         if case let (p, _)? = call(36, scalars: 3), let mw = p.first, mw > 0 {
-            if let pct = check?["firmwarePercent"] as? Int {
+            let live = st?["live"] as? [String: Any]
+            if let pct = live?["firmwarePercent"] as? Int {
                 line("Power limit (kext)", "\((mw + 500) / 1000) W sent: the firmware holds fast and slow at \(pct) % after sleep")
             } else {
                 line("Power limit (kext)", "\((mw + 500) / 1000) W")
@@ -1413,12 +1414,16 @@ enum CPUMon {
             }
             let enabled = (st["idleLimitsEnabled"] as? Bool) ?? true
             line("Idle clock limits", enabled
-                 ? "on: idle under \((st["idleThreshold"] as? Int) ?? 25) %, busy over \((st["loadThreshold"] as? Int) ?? 50) %"
+                 ? "on: idle under \((st["idleThreshold"] as? Int) ?? 8) %, busy over \((st["loadThreshold"] as? Int) ?? 85) %"
                  : "off")
             if let c = check {
                 let bad = (c["mismatches"] as? [String]) ?? []
                 let ok = (c["confirmed"] as? [String]) ?? []
+                let heat = c["eppHeldAtC"] as? Int
                 if bad.isEmpty && !ok.isEmpty { line("Last apply", "confirmed by the CPU (\(ok.joined(separator: ", ")))") }
+                if let t = heat, let e = c["eppWaiting"] as? Int {
+                    line("EPP held by heat", "\(t) °C at the last check; \(e) comes back once it cools below 85 °C")
+                }
                 for m in bad { line("Last apply", "MISMATCH: \(m)") }
             }
             if let f = st["failures"] as? [String], !f.isEmpty { line("Failures", f.joined(separator: "; ")) }
@@ -1442,8 +1447,9 @@ enum CPUMon {
         Thread.sleep(forTimeInterval: 1.1)
         // wait (up to about 3 s more) for a PM table the kext captured just now
         for _ in 0..<12 {
-            guard case let (i, _)? = call(56, scalars: 8), i.count >= 7, i[5] == 1 else { break }
-            if i[6] < 1500 { break }
+            // no table size: this CPU has none; not valid yet: the first capture is on its way
+            guard case let (i, _)? = call(56, scalars: 8), i.count >= 7, i[2] > 0 else { break }
+            if i[5] == 1 && i[6] < 1500 { break }
             Thread.sleep(forTimeInterval: 0.25)
         }
         if !watch {
@@ -1451,6 +1457,7 @@ enum CPUMon {
             exit(0)
         }
         signal(SIGINT) { _ in print("\u{1B}[?25h"); exit(0) }
+        signal(SIGTERM) { _ in print("\u{1B}[?25h"); exit(0) }
         print("\u{1B}[?25l", terminator: "")
         while true {
             let f = frame()

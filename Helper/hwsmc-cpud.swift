@@ -43,7 +43,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import IOKit.kext
 
-let DAEMON_VERSION = "1.1.6"
+let DAEMON_VERSION = "1.1.7"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -139,7 +139,14 @@ func loadStore() {
         saveStore()
         return
     }
-    guard let s = try? JSONDecoder().decode(Store.self, from: d) else { return }
+    guard let s = try? JSONDecoder().decode(Store.self, from: d) else {
+        // don't overwrite it with the next change: it may hold custom profiles
+        let aside = storePath + ".unreadable"
+        try? FileManager.default.removeItem(atPath: aside)
+        try? FileManager.default.moveItem(atPath: storePath, toPath: aside)
+        dlog("the saved settings couldn't be read (kept as \(aside)): starting with \(CPURecommended.name)")
+        return
+    }
     store = s
 }
 
@@ -401,7 +408,8 @@ func kextWrite(_ label: String, _ sel: UInt32, _ input: [UInt64]) -> Bool {
         guard [kRetNotReady, kRetBusy, kRetTimeout].contains(last) else { break }
     }
     if last == kRetNotPrivileged { amdState = "noAccess"; amdMessage = "The AMD kext refused the change." }
-    failures.append("\(label): \(describe(last))")
+    let line = "\(label): \(describe(last))"
+    if !failures.contains(line) { failures.append(line) }
     dlog("\(label) \(input) failed: \(describe(last))")
     return false
 }
@@ -418,6 +426,7 @@ func applyProfile(_ p: CPUProfile) {
     if let on = p.cpb, info.cpbSupported { kextWrite("Boost", Sel.cpbWrite, [on ? 1 : 0]) }
     if let w = p.pptW, info.apuLimit {
         // APUs use PPT for STAPM/fast/slow and ignore TDC/EDC; the kext still checks them
+        pptCompensation = nil
         kextWrite("Power limit", Sel.pptWrite, [UInt64(clamp(w, CPULimits.pptW)) * 1000, 100_000, 100_000])
     }
     if let c = p.chtcC, info.chtc { kextWrite("cHTC limit", Sel.chtcWrite, [UInt64(clamp(c, CPULimits.chtcC))]) }
@@ -454,18 +463,16 @@ func selectedProfile() -> CPUProfile? {
 var lpmOn = false
 var perfOn = false
 var heldReason: String? {
-    if lpmOn { return "lowPowerMode" }
-    if perfOn && (store.selection != nil || store.manualEPP != nil) { return "performanceMode" }
-    return nil
+    guard store.selection != nil || store.manualEPP != nil else { return nil }
+    return lpmOn ? "lowPowerMode" : perfOn ? "performanceMode" : nil
 }
 
 /// Applies what's in force now, following the Low Power Mode and
 /// performance mode rules, and publishes the result.
 func applyAll(_ reason: String) {
     failures = []
+    clearCheck()
     guard ensureAMD() else { publish(); return }
-    lastCheck = nil
-    pptCompensation = nil
     if lpmOn {
         dlog("\(reason): held while Low Power Mode is on")
         idle.update()
@@ -486,9 +493,7 @@ func applyAll(_ reason: String) {
     }
     if let e = store.manualEPP, info.epp { kextWrite("Energy preference", Sel.eppWrite, [UInt64(clamp(e, 0...255))]) }
     if info.range.baseMHz < 400 || !info.range.known { readRange() }   // ACPI CPPC fills it after the first EPP write
-    compensatePPT(selectedProfile())
-    lastCheck = verify(selectedProfile())
-    if let c = lastCheck, c.mismatches.isEmpty, !c.confirmed.isEmpty { dlog("check: confirmed by the CPU") }
+    runCheck()
     idle.update()
     publish()
 }
@@ -577,7 +582,17 @@ final class IdleLimit {
         if let t = timer { t.cancel(); timer = nil; dlog("idle clock limit off") }
         settled = nil
         pending = 0
-        if lift && mayBeCapped { send(0) }
+        guard lift && mayBeCapped else { return }
+        // the loop is off, so nothing else would try again: a refused lift
+        // must not leave the CPU at its idle clock
+        givenUpAt[0] = nil
+        for attempt in 0..<5 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.2) }
+            send(0)
+            if !mayBeCapped { return }
+            givenUpAt[0] = nil
+        }
+        dlog("the idle clock cap couldn't be lifted; trying again at the next change")
     }
 
     /// Wake or a kext reload: nothing written is known any more.
@@ -742,7 +757,7 @@ func capturePMHead() -> (floats: [Float]?, note: String?) {
 var lastCheck: CPUCheck?
 
 /// The power limit sent to make up for the firmware's cut, and its percentage.
-var pptCompensation: (sentMW: Int, percent: Int)?
+var pptCompensation: (sentMW: Int, percent: Int, targetW: Int)?
 
 /// After sleep Huawei's firmware holds the fast and slow limits at a fixed
 /// share (80 %) of what's asked, until the next restart. When the PM table
@@ -751,19 +766,18 @@ var pptCompensation: (sentMW: Int, percent: Int)?
 /// the power under the target long before STAPM's long average gets there).
 /// Nothing is sent when the firmware takes the limit as it is.
 func compensatePPT(_ p: CPUProfile?) {
-    pptCompensation = nil
-    guard let asked = p?.pptW, info.apuLimit, let f = capturePMHead().floats else { return }
+    guard pptCompensation == nil, let asked = p?.pptW, info.apuLimit, let f = capturePMHead().floats else { return }
     let want = Double(clamp(asked, CPULimits.pptW))
     let stapm = Double(f[0]), low = Double(min(f[2], f[4]))
     guard stapm.isFinite, low.isFinite, stapm > 0, low > 0, stapm < 250,
-          abs(stapm - want) <= 1, low < want - 1 else { return }
+          abs(stapm - want) <= 1, low < want - 0.5 else { return }
     let share = low / stapm
     guard share >= 0.6, share <= 0.97 else { return }
     let mw = min(Int((want * 1000 / share).rounded()), 110_000)
     let pct = Int((share * 100).rounded())
     dlog("the firmware holds fast and slow at \(pct) % (\(Int(low.rounded())) W): sending \(mw / 1000) W for \(Int(want)) W")
     if kextWrite("Power limit", Sel.pptWrite, [UInt64(mw), 100_000, 100_000]) {
-        pptCompensation = (mw, pct)
+        pptCompensation = (mw, pct, Int(want))
     }
 }
 
@@ -772,7 +786,7 @@ func verify(_ p: CPUProfile?) -> CPUCheck? {
     guard amdState == "ok", p != nil || store.manualEPP != nil else { return nil }
     var c = CPUCheck(confirmed: [], mismatches: [], pmLimitsW: nil, pmNote: nil)
     func note(_ same: Bool, _ ok: String, _ bad: String) {
-        if same { c.confirmed.append(ok) } else { c.mismatches.append(bad); dlog("check: \(bad)") }
+        if same { c.confirmed.append(ok) } else { c.mismatches.append(bad) }
     }
     func onOff(_ b: Bool) -> String { b ? "on" : "off" }
     if let want = p?.c6Idle, info.c6, let s = scalarOut(Sel.cstate, 6), s.count >= 3 {
@@ -787,6 +801,11 @@ func verify(_ p: CPUProfile?) -> CPUCheck? {
         let want = clamp(asked, 0...255)
         if e[0] != 1 {
             c.mismatches.append("EPP: CPPC isn't active, so the CPU doesn't use it")
+        } else if e[1] == 255, want != 255, let t = packageTempC(), t >= 84 {
+            // the kext's heat guard: on over 95 °C, off under 85 °C, and it
+            // puts the EPP it was last given back by itself
+            c.eppHeldAtC = Int(t.rounded())
+            c.eppWaiting = want
         } else {
             note(Int(e[1]) == want, "EPP \(want)", "EPP: asked \(want), the CPU holds \(e[1])")
         }
@@ -805,8 +824,6 @@ func verify(_ p: CPUProfile?) -> CPUCheck? {
                 c.pmLimitsW = w
                 if let comp = pptCompensation {
                     let sent = Int((Double(comp.sentMW) / 1000).rounded())
-                    c.compensatedW = sent
-                    c.firmwarePercent = comp.percent
                     let same = abs(w[1] - want) <= 1 && abs(w[2] - want) <= 1
                     note(same, "Power limit \(want) W (fast and slow; \(sent) W sent for the firmware's \(comp.percent) % after sleep)",
                          "Power limit: asked \(want) W, sent \(sent) W for the firmware's \(comp.percent) % after sleep, it holds fast \(w[1]) W, slow \(w[2]) W")
@@ -823,15 +840,65 @@ func verify(_ p: CPUProfile?) -> CPUCheck? {
         }
         if c.pmLimitsW == nil, let k = scalarOut(Sel.pptRead, 3), !k.isEmpty {
             let w = Int((k[0] + 500) / 1000)
-            note(w == want, "Power limit \(want) W (the driver's record)", "Power limit: asked \(want) W, the driver recorded \(w) W")
+            let sent = pptCompensation.map { Int((Double($0.sentMW) / 1000).rounded()) } ?? want
+            note(w == sent, "Power limit \(want) W (the driver's record)", "Power limit: asked \(sent) W, the driver recorded \(w) W")
         }
     }
-    if !c.mismatches.isEmpty, case let (rc, _, m) = callMethod(Sel.metrics, [], scalars: 1, bytes: 67 * 4),
-       rc == KERN_SUCCESS, f32(m, 1) >= 90,
-       c.mismatches.contains(where: { $0.hasPrefix("EPP") }) {
-        c.mismatches.append("The CPU is at \(Int(f32(m, 1))) °C: the AMD kext holds EPP at Power Save while it's this hot")
-    }
     return c
+}
+
+/// The package temperature the kext's heat guard goes by.
+func packageTempC() -> Double? {
+    let (rc, _, m) = callMethod(Sel.metrics, [], scalars: 1, bytes: 67 * 4)
+    guard rc == KERN_SUCCESS, m.count >= 8 else { return nil }
+    let t = Double(f32(m, 1))
+    return t.isFinite && t > 0 && t < 150 ? t : nil
+}
+
+var recheckItem: DispatchWorkItem?
+var recheckTries = 0
+
+/// Nothing of ours is in force any more (or it's about to be applied again).
+func clearCheck() {
+    recheckItem?.cancel()
+    recheckItem = nil
+    recheckTries = 0
+    lastCheck = nil
+}
+
+/// Checks what's in force, making up for the firmware's cut first when
+/// that's needed, and logs what changed since the last check.
+func runCheck() {
+    recheckItem?.cancel()
+    recheckItem = nil
+    let before = lastCheck
+    compensatePPT(selectedProfile())
+    lastCheck = verify(selectedProfile())
+    guard let c = lastCheck else { return }
+    if before == nil || before?.mismatches != c.mismatches || (before?.eppHeldAtC == nil) != (c.eppHeldAtC == nil) {
+        for m in c.mismatches { dlog("check: \(m)") }
+        if let t = c.eppHeldAtC, let e = c.eppWaiting {
+            dlog("check: the CPU is at \(t) °C, so the AMD kext holds EPP at Power Save; \(e) comes back once it cools")
+        }
+        if c.mismatches.isEmpty, c.eppHeldAtC == nil, !c.confirmed.isEmpty { dlog("check: confirmed by the CPU") }
+    }
+    // Again in 30 s: while the heat guard holds EPP until it lets go, for
+    // anything else that didn't check out 5 times at most. No timer otherwise.
+    if c.eppHeldAtC == nil {
+        guard !c.mismatches.isEmpty || c.pmNote != nil, recheckTries < 5 else { return }
+        recheckTries += 1
+    }
+    let w = DispatchWorkItem { if recheck() { publish() } }
+    recheckItem = w
+    DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: w)
+}
+
+/// Another look at a check that wasn't clean; nothing is applied again.
+func recheck() -> Bool {
+    guard let c = lastCheck, !lpmOn, !perfOn, amdState == "ok",
+          !c.mismatches.isEmpty || c.eppHeldAtC != nil || c.pmNote != nil else { return false }
+    runCheck()
+    return true
 }
 
 // MARK: - Status
@@ -844,7 +911,14 @@ func readLive() -> CPULive? {
     if let b = structOut(Sel.cpbRead, 16), u64(b, 0) != 0 { l.cpb = u64(b, 1) != 0 }
     if let s = scalarOut(Sel.cstate, 6), s.count >= 3 { l.c6 = s[2] == 1 }
     if let e = scalarOut(Sel.eppRead, 2), e.count >= 2 { l.cppcActive = e[0] == 1; l.epp = Int(e[1]) }
-    if let p = scalarOut(Sel.pptRead, 3), !p.isEmpty, p[0] != 0 { l.pptW = Int((p[0] + 500) / 1000) }
+    if let p = scalarOut(Sel.pptRead, 3), !p.isEmpty, p[0] != 0 {
+        l.pptW = Int((p[0] + 500) / 1000)
+        if let comp = pptCompensation, Int(p[0]) == comp.sentMW {
+            l.pptSentW = l.pptW
+            l.firmwarePercent = comp.percent
+            l.pptW = comp.targetW
+        }
+    }
     if let c = scalarOut(Sel.chtcRead, 1), !c.isEmpty, c[0] != 0 { l.chtcC = Int(c[0]) }
     if let c = scalarOut(Sel.caps, 5), c.count >= 5, c[4] != 0 { l.boostLimitMHz = Int(c[4]) }
     return l
@@ -915,16 +989,19 @@ func handle(_ r: CPURequest) -> Bool {
         store.selection = nil
         store.manualEPP = nil
         saveStore()
+        failures = []
         idle.stop(lift: true)
-        lastCheck = nil
+        clearCheck()
         return false
     case "epp":
         guard let e = r.epp else { return false }
         store.manualEPP = clamp(e, 0...255)
         saveStore()
         if heldReason == nil, amdState == "ok", info.epp {
-            kextWrite("Energy preference", Sel.eppWrite, [UInt64(store.manualEPP!)])
-            lastCheck = verify(selectedProfile())
+            failures.removeAll { $0.hasPrefix("Energy preference") }
+            clearCheck()
+            kextWrite("Energy preference", Sel.eppWrite, [UInt64(clamp(e, 0...255))])
+            runCheck()
         }
         return false
     case "save":
@@ -953,6 +1030,7 @@ func handle(_ r: CPURequest) -> Bool {
         if store.selection?.kind == "custom" && store.selection?.name == name {
             store.selection = nil
             idle.stop(lift: true)
+            clearCheck()
         }
         saveStore()
         return false
@@ -991,7 +1069,8 @@ func handle(_ r: CPURequest) -> Bool {
         saveStore()
         idle.update()
         return false
-    default:            // refresh
+    default:            // refresh: the sheet was opened, so don't show it an old warning
+        if ensureAMD() { _ = recheck() }
         return false
     }
 }
@@ -1016,7 +1095,6 @@ func processRequests() {
     if reapply {
         applyAll("request")
     } else {
-        failures = []
         _ = ensureAMD()
         idle.update()
         publish()
@@ -1084,6 +1162,8 @@ func registerPower() {
             IOAllowPowerChange(rootPort, Int(bitPattern: argument))
         case kMsgSystemHasPoweredOn:
             idle.reset()
+            clearCheck()                             // the SMU's limits are gone until the apply below
+            pptCompensation = nil
             perfOn = readPerfMode()                  // the firmware turns it off on sleep
             applyLater(2, "wake")                    // sleep resets the SMU's limits
         default:
@@ -1131,6 +1211,7 @@ func lpmChanged() {
     lpmOn = now
     dlog("Low Power Mode \(now ? "on" : "off")")
     if now {
+        clearCheck()                                // the LPM kext sets its own values now
         idle.update()
         publish()
     } else {
