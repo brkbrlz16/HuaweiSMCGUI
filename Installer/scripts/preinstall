@@ -13,4 +13,6 @@ if [ -n "$CU" ] && [ "$CU" != "root" ] && [ "$CU" != "loginwindow" ]; then
     fi
 fi
 rm -f /usr/local/bin/hwsmc
+# 1.1.0: stop the CPU tuning service while its files are replaced
+launchctl bootout system/com.local.hwsmc.cpud 2>/dev/null
 exit 0

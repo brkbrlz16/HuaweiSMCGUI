@@ -14,6 +14,7 @@
 //   hwsmc mic               toggle mic mute (same as Fn+F7)
 //   hwsmc chargefull [cancel]  charge to 100% once, then the custom limit again (kext 0.4.7)
 //   hwsmc airplane          toggle airplane mode (same as Fn+F9)
+//   hwsmc cpu [--watch]     CPU power and tuning monitor; reads only while it runs
 //
 // The daemon does not poll: it waits for kext messages and CoreAudio change events.
 
@@ -25,7 +26,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.0.31"
+let HELPER_VERSION = "1.1.8"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1234,6 +1235,239 @@ func status() {
     print("mic muted (macOS): \(micIsMuted())")
 }
 
+// MARK: - CPU monitor (hwsmc cpu)
+//
+// Reads only while it runs: once, or every second with --watch. Everything
+// comes from the AMD kext's read selectors (no root needed), the PM table
+// snapshot the kext keeps while someone asks for it, hwsmc-cpud's published
+// state and the battery. Nothing here writes.
+
+enum CPUMon {
+    static var conn: io_connect_t = 0
+    static var prevTicks: [[UInt32]] = []
+
+    static func open() -> Bool {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AMDRyzenCPUPowerManagement"))
+        guard svc != 0 else { return false }
+        defer { IOObjectRelease(svc) }
+        return IOServiceOpen(svc, mach_task_self_, 0, &conn) == KERN_SUCCESS
+    }
+
+    /// Scalars in, scalars and bytes out; nil on failure.
+    static func call(_ sel: UInt32, _ input: [UInt64] = [], scalars: Int = 0, bytes: Int = 0) -> ([UInt64], [UInt8])? {
+        var inp = input
+        var out = [UInt64](repeating: 0, count: max(scalars, 1))
+        var n = UInt32(scalars)
+        var buf = [UInt8](repeating: 0, count: max(bytes, 1))
+        var size = bytes
+        let r = IOConnectCallMethod(conn, sel, &inp, UInt32(inp.count), nil, 0, &out, &n, &buf, &size)
+        guard r == KERN_SUCCESS else { return nil }
+        return (Array(out.prefix(Int(n))), Array(buf.prefix(size)))
+    }
+
+    static func f32(_ b: [UInt8], _ i: Int) -> Float {
+        guard b.count >= (i + 1) * 4 else { return .nan }
+        var bits: UInt32 = 0
+        for k in 0..<4 { bits |= UInt32(b[i * 4 + k]) << (8 * UInt32(k)) }
+        return Float(bitPattern: bits)
+    }
+
+    static func u64(_ b: [UInt8], _ i: Int) -> UInt64 {
+        guard b.count >= (i + 1) * 8 else { return 0 }
+        var v: UInt64 = 0
+        for k in 0..<8 { v |= UInt64(b[i * 8 + k]) << (8 * UInt64(k)) }
+        return v
+    }
+
+    /// Per logical CPU load (0...100) since the last call.
+    static func loads() -> [Double] {
+        var count: natural_t = 0
+        var arr: processor_info_array_t?
+        var infoCount: mach_msg_type_number_t = 0
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        guard host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &count, &arr, &infoCount) == KERN_SUCCESS,
+              let a = arr else { return [] }
+        defer { vm_deallocate(mach_task_self_, vm_address_t(bitPattern: a), vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.size)) }
+        let n = Int(count)
+        var now: [[UInt32]] = []
+        for i in 0..<n {
+            let base = i * Int(CPU_STATE_MAX)
+            now.append([UInt32(bitPattern: a[base + Int(CPU_STATE_USER)]), UInt32(bitPattern: a[base + Int(CPU_STATE_SYSTEM)]),
+                        UInt32(bitPattern: a[base + Int(CPU_STATE_IDLE)]), UInt32(bitPattern: a[base + Int(CPU_STATE_NICE)])])
+        }
+        defer { prevTicks = now }
+        guard prevTicks.count == n else { return [] }
+        return (0..<n).map { i in
+            let d = (0..<4).map { Double(now[i][$0] &- prevTicks[i][$0]) }
+            let total = d.reduce(0, +)
+            return total > 0 ? (d[0] + d[1] + d[3]) * 100 / total : 0
+        }
+    }
+
+    /// Battery draw in W while on battery (from AppleSmartBattery), else nil.
+    static func batteryDrawW() -> Double? {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard svc != 0 else { return nil }
+        defer { IOObjectRelease(svc) }
+        guard (getProp(svc, "ExternalConnected") as? Bool) != true,
+              let mA = (getProp(svc, "InstantAmperage") ?? getProp(svc, "Amperage")) as? NSNumber,
+              let mV = getProp(svc, "Voltage") as? NSNumber else { return nil }
+        var a = mA.int64Value                  // a negative value can come as its 64-bit pattern
+        if a > 32_767 && a < 65_536 { a -= 65_536 }   // ...or as a 16-bit one
+        let w = abs(Double(a)) * mV.doubleValue / 1_000_000
+        return w > 0 ? w : nil
+    }
+
+    /// The PM table head (Renoir/Cezanne layouts only), with its age in ms.
+    static func pmHead() -> (f: [Float], ageMs: UInt64, version: UInt64)? {
+        guard case let (i, _)? = call(56, scalars: 8), i.count >= 7, i[5] == 1, i[2] >= 0x48 else { return nil }
+        let family = (i[0] >> 16) & 0xFF
+        guard family == 0x37 || family == 0x40,
+              case let (_, b)? = call(57, [1, 0], bytes: 0x48), b.count >= 0x48 else { return nil }
+        return ((0..<18).map { f32(b, $0) }, i[6], i[0])
+    }
+
+    static func status() -> [String: Any]? {
+        let svc = findService()
+        guard svc != 0 else { return nil }
+        defer { IOObjectRelease(svc) }
+        guard let s = getProp(svc, "cpu-status") as? String, let d = s.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+    }
+
+    static func w(_ v: Float) -> String { v.isFinite && v >= 0 && v < 500 ? String(format: "%5.1f W", v) : "    –  " }
+
+    static func frame() -> String {
+        var out: [String] = []
+        func line(_ k: String, _ v: String) { out.append(k.padding(toLength: 24, withPad: " ", startingAt: 0) + v) }
+
+        // package
+        if case let (sc, m)? = call(4, scalars: 1, bytes: 67 * 4), let cores = sc.first {
+            line("Package power", w(f32(m, 0)) + "   (the kext's estimate)")
+            line("Package temperature", String(format: "%5.1f °C", f32(m, 1)))
+            let clocks: [Int] = (0..<Int(min(cores, 64))).map { i in
+                let v = f32(m, 3 + i)
+                return v.isFinite && v >= 0 && v < 10_000 ? Int(v.rounded()) : 0
+            }
+            if !clocks.isEmpty {
+                line("Core clocks (MHz)", clocks.map { String($0) }.joined(separator: " "))
+            }
+        }
+        let l = loads()
+        if !l.isEmpty {
+            line("CPU load", String(format: "%.0f %% average, busiest thread %.0f %%", l.reduce(0, +) / Double(l.count), l.max() ?? 0))
+        }
+        if let b = batteryDrawW() { line("Battery draw", String(format: "%5.1f W   (whole laptop)", b)) }
+
+        // firmware limits
+        out.append("")
+        if let pm = pmHead() {
+            let f = pm.f
+            let old = pm.ageMs > 3000 ? "  (old: the kext hasn't refreshed it)" : ""
+            line("Firmware (PM table)", String(format: "version %06llX, %.1f s old", pm.version, Double(pm.ageMs) / 1000) + old)
+            line("  STAPM", "\(w(f[1])) of \(w(f[0]))   long average")
+            line("  Slow", "\(w(f[5])) of \(w(f[4]))   short average")
+            line("  Fast", "\(w(f[3])) of \(w(f[2]))   now")
+            if f[16].isFinite, f[17].isFinite, f[16] > 0, f[16] < 150 {
+                line("  Temperature", String(format: "%5.1f of %.0f °C", f[17], f[16]))
+            }
+        } else {
+            line("Firmware (PM table)", "not available")
+        }
+
+        // settings in force
+        out.append("")
+        if case let (e, _)? = call(23, scalars: 2), e.count >= 2 {
+            line("EPP", e[0] == 1 ? "\(e[1])/255" : "CPPC off (EPP not used)")
+        }
+        if case let (_, b)? = call(11, bytes: 16), u64(b, 0) != 0 { line("Boost (CPB)", u64(b, 1) != 0 ? "on" : "off") }
+        if case let (s, _)? = call(34, scalars: 6), s.count >= 3 { line("Deep idle (CC6)", s[2] == 1 ? "on" : "off") }
+        let st = status()
+        let check = st?["check"] as? [String: Any]
+        if case let (p, _)? = call(36, scalars: 3), let mw = p.first, mw > 0 {
+            let live = st?["live"] as? [String: Any]
+            if let pct = live?["firmwarePercent"] as? Int {
+                line("Power limit (kext)", "\((mw + 500) / 1000) W sent: the firmware holds fast and slow at \(pct) % after sleep")
+            } else {
+                line("Power limit (kext)", "\((mw + 500) / 1000) W")
+            }
+        }
+        if case let (r, _)? = call(68, scalars: 8), r.count >= 8, r[3] > 0,
+           case let (_, c)? = call(1, bytes: 32) {
+            let base = Double(f32(c, 0))
+            let mhz = { (perf: UInt64) -> Int in Int((Double(perf) * base / Double(r[3])).rounded()) }
+            if r[6] != 0 && r[6] < r[4] {
+                line("Clock cap", "≤ \(mhz(r[6])) MHz (max perf \(r[6]) of \(r[4]))")
+            } else {
+                line("Clock cap", "none")
+            }
+        }
+
+        // hwsmc-cpud
+        out.append("")
+        if let st = st {
+            let sel = st["selection"] as? [String: Any]
+            line("Profile", (sel?["name"] as? String) ?? "none")
+            if let h = st["held"] as? String {
+                line("Held", h == "lowPowerMode" ? "Low Power Mode is on" : "Performance Mode is on")
+            }
+            let enabled = (st["idleLimitsEnabled"] as? Bool) ?? true
+            line("Idle clock limits", enabled
+                 ? "on: idle under \((st["idleThreshold"] as? Int) ?? 8) %, busy over \((st["loadThreshold"] as? Int) ?? 85) %"
+                 : "off")
+            if let c = check {
+                let bad = (c["mismatches"] as? [String]) ?? []
+                let ok = (c["confirmed"] as? [String]) ?? []
+                let heat = c["eppHeldAtC"] as? Int
+                if bad.isEmpty && !ok.isEmpty { line("Last apply", "confirmed by the CPU (\(ok.joined(separator: ", ")))") }
+                if let t = heat, let e = c["eppWaiting"] as? Int {
+                    line("EPP held by heat", "\(t) °C at the last check; \(e) comes back once it cools below 85 °C")
+                }
+                for m in bad { line("Last apply", "MISMATCH: \(m)") }
+            }
+            if let f = st["failures"] as? [String], !f.isEmpty { line("Failures", f.joined(separator: "; ")) }
+        } else {
+            line("CPU tuning service", "no state published")
+        }
+        return out.joined(separator: "\n")
+    }
+
+    static func run(_ args: [String]) -> Never {
+        guard open() else {
+            print("AMDRyzenCPUPowerManagement isn't loaded (or couldn't be opened).")
+            exit(1)
+        }
+        let watch = args.contains("--watch") || args.contains("-w")
+        // The kext samples only while someone asks: ask once, give it a
+        // second, then read (the PM table is kept fresh the same way).
+        _ = call(4, scalars: 1, bytes: 67 * 4)
+        _ = call(56, scalars: 8)
+        _ = loads()
+        Thread.sleep(forTimeInterval: 1.1)
+        // wait (up to about 3 s more) for a PM table the kext captured just now
+        for _ in 0..<12 {
+            // no table size: this CPU has none; not valid yet: the first capture is on its way
+            guard case let (i, _)? = call(56, scalars: 8), i.count >= 7, i[2] > 0 else { break }
+            if i[5] == 1 && i[6] < 1500 { break }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        if !watch {
+            print(frame())
+            exit(0)
+        }
+        signal(SIGINT) { _ in print("\u{1B}[?25h"); exit(0) }
+        signal(SIGTERM) { _ in print("\u{1B}[?25h"); exit(0) }
+        print("\u{1B}[?25l", terminator: "")
+        while true {
+            let f = frame()
+            print("\u{1B}[H\u{1B}[2J" + f + "\n\nEvery second · Ctrl-C to stop")
+            fflush(stdout)
+            Thread.sleep(forTimeInterval: 1)
+        }
+    }
+}
+
 func usage() -> Never {
     print("""
     usage: hwsmc status
@@ -1251,6 +1485,7 @@ func usage() -> Never {
            hwsmc kbdhud explore [from] [to]     cycle the glass's private variants (default 0..23)
            hwsmc kbdhud variant N|off|default   private glass variant (default 11, off = public glass)
            hwsmc perf on|off|status
+           hwsmc cpu [--watch]        CPU power draw, firmware limits, clocks and tuning state (reads only)
            hwsmc fnpriority functions|hotkeys|status
            hwsmc ecdump
            hwsmc settings          open the HuaweiSMC pane in System Settings
@@ -1456,6 +1691,8 @@ case "fnpriority":
     }
 case "settings":
     if !openSettingsPane() { print("The HuaweiSMC settings pane isn't installed."); exit(1) }
+case "cpu":
+    CPUMon.run(Array(args.dropFirst(2)))
 case "version":
     print("hwsmc \(HELPER_VERSION)")
 case "mic":
