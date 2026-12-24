@@ -143,7 +143,7 @@ struct PaneView: View {
     private var limitsSubtitle: String {
         if model.perfOn { return "Set by Huawei's firmware (Performance Mode)" }
         if model.cpuReady, let st = model.cpu {
-            if st.held == "lowPowerMode" { return "Set by Huawei's firmware; CPU Tuning is held in Low Power Mode" }
+            if st.held == "lowPowerMode" { return "Huawei's own limits; CPU Tuning is held in Low Power Mode" }
             if let w = model.cpuActiveProfile?.pptW { return "CPU Tuning: \(w) W" }
         }
         return "Set by Huawei's firmware"

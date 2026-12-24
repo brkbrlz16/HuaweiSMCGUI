@@ -43,7 +43,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import IOKit.kext
 
-let DAEMON_VERSION = "1.1.7"
+let DAEMON_VERSION = "1.1.8"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
@@ -1109,10 +1109,17 @@ var rootPort: io_connect_t = 0
 var powerNotifier: io_object_t = 0
 var pendingApply: DispatchWorkItem?
 
-/// Applies after a delay; a newer request replaces an older one.
+/// Applies after a delay; a newer request replaces an older one. Performance
+/// mode is read when it applies, not before: plugging in usually turns Low
+/// Power Mode off too, and whichever of the two applies must know about it.
 func applyLater(_ seconds: Double, _ reason: String) {
     pendingApply?.cancel()
-    let w = DispatchWorkItem { applyAll(reason) }
+    let w = DispatchWorkItem {
+        let now = readPerfMode()
+        if now != perfOn { dlog("performance mode \(now ? "on" : "off")") }
+        perfOn = now
+        applyAll(reason)
+    }
     pendingApply = w
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
 }
@@ -1175,9 +1182,11 @@ func registerPower() {
     IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
 }
 
-/// The charger was connected or removed: the firmware may have turned
-/// performance mode off (it needs the charger). Only the AC state matters,
-/// so the battery percentage updates in between cost nothing.
+/// The charger was connected or removed. Huawei's firmware loads its own power
+/// limits at that moment (and may turn performance mode off, which needs the
+/// charger); the AMD kext doesn't notice, so the profile is applied again.
+/// Only the AC state matters: the battery percentage updates in between
+/// apply nothing.
 var lastOnAC: Bool?
 
 func onACNow() -> Bool {
@@ -1188,15 +1197,10 @@ func onACNow() -> Bool {
 
 func powerSourceChanged() {
     let ac = onACNow()
-    defer { lastOnAC = ac }
-    guard let before = lastOnAC, before != ac else { return }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-        let now = readPerfMode()
-        guard now != perfOn else { return }
-        perfOn = now
-        dlog("performance mode \(now ? "on" : "off") (charger \(ac ? "connected" : "removed"))")
-        if now { applyAll("performance mode on") } else { applyAll("performance mode off") }
-    }
+    let before = lastOnAC
+    lastOnAC = ac
+    guard let before, before != ac else { return }
+    applyLater(3, "charger \(ac ? "connected" : "removed")")
 }
 
 /// macOS Low Power Mode counts only with AMDRyzenLPMEnabler loaded: without

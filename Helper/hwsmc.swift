@@ -26,7 +26,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.7"
+let HELPER_VERSION = "1.1.8"
 
 // MARK: - Event codes (must match the kext)
 

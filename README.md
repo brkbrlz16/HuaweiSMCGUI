@@ -55,9 +55,10 @@ System Settings pane, a background helper, a CPU tuning service and the
   package power and temperature, the firmware's STAPM, slow and fast limits
   with their current values, battery draw, core clocks, load, EPP, boost,
   CC6, the clock cap and the profile in force. It reads only while it runs.
-- Applied again after every wake. Held while macOS Low Power Mode is on (with
-  AMDRyzenLPMEnabler loaded), set aside while
-  Huawei's performance mode is on.
+- Applied again after every wake, and after the charger is connected or
+  removed (Huawei's firmware loads its own limits then). Held while macOS Low
+  Power Mode is on (with AMDRyzenLPMEnabler loaded), set aside while Huawei's
+  performance mode is on.
 - Needs DrogaBox's **AMDRyzenCPUPowerManagement** and **SMCAMDProcessor**
   kexts, 3.46.0 or later, installed together from the same
   [release](https://github.com/DrogaBox/ryzenstatus-utils/releases). Without
