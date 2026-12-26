@@ -15,6 +15,7 @@
 //   hwsmc chargefull [cancel]  charge to 100% once, then the custom limit again (kext 0.4.7)
 //   hwsmc airplane          toggle airplane mode (same as Fn+F9)
 //   hwsmc cpu [--watch]     CPU power and tuning monitor; reads only while it runs
+//   hwsmc log               shutdown and wake log (kext 0.6.0+)
 //
 // The daemon does not poll: it waits for kext messages and CoreAudio change events.
 
@@ -26,7 +27,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.8"
+let HELPER_VERSION = "1.1.9"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1233,6 +1234,130 @@ func status() {
         if let v = getProp(svc, k) { print("\(k): \(v)") }
     }
     print("mic muted (macOS): \(micIsMuted())")
+    HWLog.summary(svc)
+}
+
+// MARK: - Shutdown and wake log (hwsmc log)
+//
+// Prints what the kext (0.6.0 or later) already published: the EC's own log
+// of shutdowns and wakes, and its record of the last wakes. Asks for nothing,
+// so it adds no work after a wake.
+
+enum HWLog {
+    static func num(_ d: [String: Any], _ k: String) -> Int? { (d[k] as? NSNumber)?.intValue }
+    static func str(_ d: [String: Any], _ k: String) -> String? { d[k] as? String }
+
+    static let dateFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d MMM yyyy HH:mm:ss"
+        return f
+    }()
+
+    static func date(_ d: [String: Any], _ k: String = "time") -> String? {
+        num(d, k).map { dateFormat.string(from: Date(timeIntervalSince1970: TimeInterval($0))) }
+    }
+
+    static func duration(_ s: Int) -> String {
+        if s < 120 { return "\(s) s" }
+        if s < 7200 { return "\(s / 60) min \(s % 60) s" }
+        return "\(s / 3600) h \(s / 60 % 60) min"
+    }
+
+    static func entry(_ e: [String: Any]) -> String {
+        if let err = str(e, "error") { return err }
+        var parts: [String] = []
+        if let s = str(e, "shutdown-code") { parts.append("shutdown \(s)") }
+        if let w = str(e, "wake-code") { parts.append("wake \(w)") }
+        if parts.isEmpty { parts.append("no code") }
+        if let x = str(e, "extra"), x != "0x00" { parts.append("extra \(x)") }
+        return (date(e) ?? "date unknown") + "   " + parts.joined(separator: ", ")
+            + "   (raw time \(str(e, "raw-time") ?? "?"))"
+    }
+
+    static func line(_ k: String, _ v: String) -> String {
+        "      " + k.padding(toLength: 27, withPad: " ", startingAt: 0) + v
+    }
+
+    static func ecText(_ svc: io_service_t) -> [String] {
+        var out = ["EC log: shutdowns and wakes, as the laptop's own controller recorded them"]
+        let status = getProp(svc, "ec-log-status") as? String ?? "?"
+        let count = (getProp(svc, "ec-log-count") as? NSNumber)?.intValue
+        out.append("   " + (count.map { "\($0) entries, " } ?? "") + status)
+        if let c = getProp(svc, "ec-clock") as? String { out.append("   EC clock: \(c)") }
+        for e in getProp(svc, "ec-log") as? [[String: Any]] ?? [] {
+            let n = "#\(num(e, "number") ?? 0)".padding(toLength: 6, withPad: " ", startingAt: 0)
+            out.append("   " + n + entry(e))
+        }
+        let codes = getProp(svc, "ec-boot-codes") as? [[String: Any]] ?? []
+        if !codes.isEmpty {
+            out.append("")
+            out.append("Huawei's boot codes, read when macOS started")
+            for c in codes {
+                let which = (str(c, "which") ?? "?").padding(toLength: 10, withPad: " ", startingAt: 0)
+                out.append("   " + which + (date(c) ?? "date unknown") + "   code \(str(c, "code") ?? "?")")
+            }
+        }
+        return out
+    }
+
+    static func wakeText(_ w: [String: Any]) -> [String] {
+        var out = ["   #\(num(w, "number") ?? 0)  \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)), lid \(str(w, "lid") ?? "unknown")"]
+        if let t = str(w, "taken"), t.hasPrefix("late") { out.append(line("note", "registers read \(t)")) }
+        for (k, name) in [("pin-power-button", "power button pin"), ("pin-xhc0", "XHC0 pin"), ("pin-xhc1", "XHC1 pin"),
+                          ("usb-xhc0", "XHC0 signal (Bluetooth)"), ("usb-xhc1", "XHC1 signal (fingerprint)"),
+                          ("pins-other-new", "other new pin flags"), ("acpi-flags", "ACPI flags"), ("acpi-raw", "ACPI registers")] {
+            if let v = str(w, k) { out.append(line(name, v)) }
+        }
+        out.append(line("macOS at the wake", "type \(str(w, "macos-type-first") ?? "?"), reason \(str(w, "macos-reason-first") ?? "?")"))
+        if let t = str(w, "macos-type-later") {
+            out.append(line("macOS 5 s later", "type \(t), reason \(str(w, "macos-reason-later") ?? "?")"))
+        }
+        if let c = str(w, "boot-code") {
+            out.append(line("latest boot code", c + (date(w, "boot-code-time").map { " (\($0))" } ?? "")))
+        }
+        if let ec = w["ec-log-new"] as? [[String: Any]] {
+            if ec.isEmpty { out.append(line("EC log", "nothing new")) }
+            for e in ec { out.append(line("EC log #\(num(e, "number") ?? 0)", entry(e))) }
+        } else {
+            out.append(line("EC log", "not read for this wake"))
+        }
+        return out
+    }
+
+    static func service() -> io_service_t {
+        let svc = findService()
+        guard svc != 0 else { print("HuaweiSMC kext not found"); exit(1) }
+        return svc
+    }
+
+    static func run() -> Never {
+        let svc = service()
+        guard getProp(svc, "ec-log-status") != nil else {
+            print("This needs HuaweiSMC kext 0.6.0 or later (loaded: \(getProp(svc, "build") as? String ?? "?")).")
+            exit(1)
+        }
+        var out = ecText(svc)
+        out.append("")
+        out.append("Wakes since macOS started, newest first")
+        let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
+        if wakes.isEmpty { out.append("   none yet (or WakeRecord is off in the kext's Info.plist)") }
+        for w in wakes { out += wakeText(w); out.append("") }
+        print(out.joined(separator: "\n"))
+        exit(0)
+    }
+
+    /// Two lines for hwsmc status.
+    static func summary(_ svc: io_service_t) {
+        guard let status = getProp(svc, "ec-log-status") as? String else { return }
+        let log = getProp(svc, "ec-log") as? [[String: Any]] ?? []
+        print("EC log: \(status)" + (log.first.map { "; newest: \(entry($0))" } ?? ""))
+        let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
+        if let w = wakes.first {
+            print("last wake: \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)), "
+                  + "macOS type \(str(w, "macos-type-later") ?? str(w, "macos-type-first") ?? "?") (details: hwsmc log)")
+        }
+    }
 }
 
 // MARK: - CPU monitor (hwsmc cpu)
@@ -1487,6 +1612,7 @@ func usage() -> Never {
            hwsmc perf on|off|status
            hwsmc cpu [--watch]        CPU power draw, firmware limits, clocks and tuning state (reads only)
            hwsmc fnpriority functions|hotkeys|status
+           hwsmc log                  shutdowns and wakes from the EC's log, and the last 8 wakes in detail
            hwsmc ecdump
            hwsmc settings          open the HuaweiSMC pane in System Settings
            hwsmc version
@@ -1662,6 +1788,8 @@ case "perf":
         print(v == 1 ? "performance (up to 54 W on AC)" : v == 0 ? "balanced (up to 45 W)" : "unknown")
     default: usage()
     }
+case "log":
+    HWLog.run()
 case "ecdump":
     // Read-only dump of all 256 EC registers (for finding unknown values).
     guard setProp("HWSMC-ECDump", 1) else { exit(1) }
