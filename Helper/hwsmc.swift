@@ -27,7 +27,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.10"
+let HELPER_VERSION = "1.1.11"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1273,8 +1273,9 @@ enum HWLog {
     /// Only the codes whose meaning the records have shown.
     static func shutdownName(_ code: String) -> String {
         switch code {
-        case "0x01": return "restart or shutdown (\(code))"
+        case "0x01": return "shut down (\(code))"
         case "0x03": return "went to sleep (\(code))"
+        case "0x06": return "forced power-off (\(code))"
         default: return "shutdown, code \(code), meaning unknown"
         }
     }
@@ -1307,6 +1308,29 @@ enum HWLog {
 
     static func line(_ k: String, _ v: String) -> String {
         "      " + k.padding(toLength: 18, withPad: " ", startingAt: 0) + v
+    }
+
+    /// How the last session ended, and what macOS was told about it (kext 0.7.1).
+    static func lastShutdown(_ svc: io_service_t) -> [String: Any]? { getProp(svc, "last-shutdown") as? [String: Any] }
+
+    static func causeText(_ d: [String: Any]) -> String {
+        (str(d, "cause") ?? "?") + (str(d, "ec-code").map { " (\($0))" } ?? "")
+    }
+
+    static func toldText(_ d: [String: Any]) -> String {
+        guard let v = num(d, "macos-told") else { return "macOS hasn't asked yet" }
+        return "macOS was told \(v)" + (v == 5 ? " (normal)" : v == 3 ? " (forced)" : "")
+    }
+
+    static func shutdownText(_ svc: io_service_t) -> [String] {
+        guard let d = lastShutdown(svc) else { return [] }
+        var out = ["How the last session ended", line("cause", causeText(d)), line("macOS", toldText(d))]
+        func sec(_ k: String) -> String? { num(d, k).map { String(format: "%.2f s", Double($0) / 1000) } }
+        if let e = sec("ec-read-ms") {
+            let asked = sec("macos-asked-ms").map { "macOS asked at \($0)" } ?? "macOS hasn't asked yet"
+            out.append(line("time since start", "the EC answered at \(e), \(asked)"))
+        }
+        return out + [""]
     }
 
     static func ecText(_ svc: io_service_t) -> [String] {
@@ -1347,7 +1371,6 @@ enum HWLog {
         out.append(line("XHC1 woke it", str(w, "usb-xhc1") ?? "?"))
         out.append(line("on XHC1 at sleep", str(w, "xhc1-devices") ?? "?"))
         out.append(line("lid", str(w, "lid") ?? "?"))
-        if let c = str(w, "boot-code") { out.append(line("boot code", c)) }
         if let ec = w["ec-log-new"] as? [[String: Any]] {
             if ec.isEmpty { out.append(line("EC log", "nothing new")) }
             for e in ec { out.append(line("EC log #\(num(e, "number") ?? 0)", entry(e))) }
@@ -1370,7 +1393,7 @@ enum HWLog {
             print("This needs HuaweiSMC kext 0.7.0 or later (loaded: \(getProp(svc, "build") as? String ?? "?")).")
             exit(1)
         }
-        var out = ecText(svc)
+        var out = shutdownText(svc) + ecText(svc)
         out.append("")
         out.append("Wakes since macOS started, newest first (macOS's own time)")
         if wakes.isEmpty { out.append("   none yet (or WakeRecord is off in the kext's Info.plist)") }
@@ -1384,6 +1407,7 @@ enum HWLog {
         guard let status = getProp(svc, "ec-log-status") as? String else { return }
         let log = getProp(svc, "ec-log") as? [[String: Any]] ?? []
         print("EC log: \(status)" + (log.first.map { "; newest: \(entry($0)), \(rough($0))" } ?? ""))
+        if let d = lastShutdown(svc) { print("last session ended: \(causeText(d)); \(toldText(d))") }
         let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
         if let w = wakes.first {
             print("last wake: \(date(w) ?? "?"), \(str(w, "cause") ?? "?"), screen \(str(w, "screen") ?? "?") (details: hwsmc log)")
