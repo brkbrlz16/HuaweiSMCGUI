@@ -27,7 +27,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.12"
+let HELPER_VERSION = "1.1.13"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1284,7 +1284,7 @@ enum HWLog {
         switch code {
         case "0x01": return "started up (\(code))"
         case "0x03": return "woken by the power button (\(code))"
-        case "0x04": return "woken by USB: Bluetooth, the fingerprint reader or a device (\(code))"
+        case "0x04": return "woken by USB or a timer (\(code))"
         case "0x20": return "woken by opening the lid (\(code))"
         default: return "wake, code \(code), meaning unknown"
         }
@@ -1356,14 +1356,26 @@ enum HWLog {
         return out
     }
 
+    /// The reason macOS found by itself for a wake the kext left alone, e.g. RTC.
+    static func macOSReason(_ w: [String: Any]) -> String? {
+        guard str(w, "cause") == "unclear", let r = str(w, "macos-reason-later"),
+              !r.isEmpty, r != "not set", r != "empty" else { return nil }
+        return r
+    }
+
+    static func wakeCause(_ w: [String: Any]) -> String {
+        guard let r = macOSReason(w) else { return str(w, "cause") ?? "?" }
+        return r.hasPrefix("RTC") ? "scheduled by macOS (\(r))" : "named by macOS (\(r))"
+    }
+
     static func wakeText(_ w: [String: Any]) -> [String] {
-        var out = ["   #\(num(w, "number") ?? 0)  \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)): \(str(w, "cause") ?? "?")"]
+        var out = ["   #\(num(w, "number") ?? 0)  \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)): \(wakeCause(w))"]
         var screen = str(w, "screen") ?? "?"
         if screen == "turned on", let ms = num(w, "decided-ms") {
             screen += String(format: ", %.1f s after the kext noticed the wake", Double(ms) / 1000)
         }
         out.append(line("screen", screen))
-        out.append(line("name for macOS", str(w, "name") ?? "?"))
+        out.append(line("name for macOS", macOSReason(w) != nil ? "not needed, macOS has its own" : str(w, "name") ?? "?"))
         if let t = str(w, "macos-type-later") {
             out.append(line("macOS 5 s later", "type \(t), reason \(str(w, "macos-reason-later") ?? "?")"))
         }
@@ -1411,7 +1423,7 @@ enum HWLog {
         if let d = lastShutdown(svc) { print("last session ended: \(causeText(d)); \(toldText(d))") }
         let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
         if let w = wakes.first {
-            print("last wake: \(date(w) ?? "?"), \(str(w, "cause") ?? "?"), screen \(str(w, "screen") ?? "?") (details: hwsmc log)")
+            print("last wake: \(date(w) ?? "?"), \(wakeCause(w)), screen \(str(w, "screen") ?? "?") (details: hwsmc log)")
         }
     }
 }
