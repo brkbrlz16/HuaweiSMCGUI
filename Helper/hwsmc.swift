@@ -27,7 +27,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.9"
+let HELPER_VERSION = "1.1.10"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1258,6 +1258,37 @@ enum HWLog {
         num(d, k).map { dateFormat.string(from: Date(timeIntervalSince1970: TimeInterval($0))) }
     }
 
+    /// EC times are rough (its clock runs slow), so no seconds and "about".
+    static let roughFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d MMM yyyy HH:mm"
+        return f
+    }()
+
+    static func rough(_ d: [String: Any]) -> String {
+        num(d, "time").map { "about " + roughFormat.string(from: Date(timeIntervalSince1970: TimeInterval($0))) } ?? "time unknown"
+    }
+
+    /// Only the codes whose meaning the records have shown.
+    static func shutdownName(_ code: String) -> String {
+        switch code {
+        case "0x01": return "restart or shutdown (\(code))"
+        case "0x03": return "went to sleep (\(code))"
+        default: return "shutdown, code \(code), meaning unknown"
+        }
+    }
+
+    static func wakeName(_ code: String) -> String {
+        switch code {
+        case "0x01": return "started up (\(code))"
+        case "0x03": return "woken by the power button (\(code))"
+        case "0x04": return "woken by USB: Bluetooth, the fingerprint reader or a device (\(code))"
+        case "0x20": return "woken by opening the lid (\(code))"
+        default: return "wake, code \(code), meaning unknown"
+        }
+    }
+
     static func duration(_ s: Int) -> String {
         if s < 120 { return "\(s) s" }
         if s < 7200 { return "\(s / 60) min \(s % 60) s" }
@@ -1267,16 +1298,15 @@ enum HWLog {
     static func entry(_ e: [String: Any]) -> String {
         if let err = str(e, "error") { return err }
         var parts: [String] = []
-        if let s = str(e, "shutdown-code") { parts.append("shutdown \(s)") }
-        if let w = str(e, "wake-code") { parts.append("wake \(w)") }
+        if let s = str(e, "shutdown-code") { parts.append(shutdownName(s)) }
+        if let w = str(e, "wake-code") { parts.append(wakeName(w)) }
         if parts.isEmpty { parts.append("no code") }
-        if let x = str(e, "extra"), x != "0x00" { parts.append("extra \(x)") }
-        return (date(e) ?? "date unknown") + "   " + parts.joined(separator: ", ")
-            + "   (raw time \(str(e, "raw-time") ?? "?"))"
+        if let x = str(e, "extra"), x != "0x00" { parts.append("extra value \(x)") }
+        return parts.joined(separator: ", ")
     }
 
     static func line(_ k: String, _ v: String) -> String {
-        "      " + k.padding(toLength: 27, withPad: " ", startingAt: 0) + v
+        "      " + k.padding(toLength: 18, withPad: " ", startingAt: 0) + v
     }
 
     static func ecText(_ svc: io_service_t) -> [String] {
@@ -1284,10 +1314,10 @@ enum HWLog {
         let status = getProp(svc, "ec-log-status") as? String ?? "?"
         let count = (getProp(svc, "ec-log-count") as? NSNumber)?.intValue
         out.append("   " + (count.map { "\($0) entries, " } ?? "") + status)
-        if let c = getProp(svc, "ec-clock") as? String { out.append("   EC clock: \(c)") }
+        out.append("   Times are rough: this controller's clock runs slow until the next startup.")
         for e in getProp(svc, "ec-log") as? [[String: Any]] ?? [] {
             let n = "#\(num(e, "number") ?? 0)".padding(toLength: 6, withPad: " ", startingAt: 0)
-            out.append("   " + n + entry(e))
+            out.append("   " + n + rough(e).padding(toLength: 26, withPad: " ", startingAt: 0) + entry(e))
         }
         let codes = getProp(svc, "ec-boot-codes") as? [[String: Any]] ?? []
         if !codes.isEmpty {
@@ -1295,27 +1325,29 @@ enum HWLog {
             out.append("Huawei's boot codes, read when macOS started")
             for c in codes {
                 let which = (str(c, "which") ?? "?").padding(toLength: 10, withPad: " ", startingAt: 0)
-                out.append("   " + which + (date(c) ?? "date unknown") + "   code \(str(c, "code") ?? "?")")
+                out.append("   " + which + rough(c) + "   code \(str(c, "code") ?? "?")")
             }
         }
         return out
     }
 
     static func wakeText(_ w: [String: Any]) -> [String] {
-        var out = ["   #\(num(w, "number") ?? 0)  \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)), lid \(str(w, "lid") ?? "unknown")"]
-        if let t = str(w, "taken"), t.hasPrefix("late") { out.append(line("note", "registers read \(t)")) }
-        for (k, name) in [("pin-power-button", "power button pin"), ("pin-xhc0", "XHC0 pin"), ("pin-xhc1", "XHC1 pin"),
-                          ("usb-xhc0", "XHC0 signal (Bluetooth)"), ("usb-xhc1", "XHC1 signal (fingerprint)"),
-                          ("pins-other-new", "other new pin flags"), ("acpi-flags", "ACPI flags"), ("acpi-raw", "ACPI registers")] {
-            if let v = str(w, k) { out.append(line(name, v)) }
+        var out = ["   #\(num(w, "number") ?? 0)  \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)): \(str(w, "cause") ?? "?")"]
+        var screen = str(w, "screen") ?? "?"
+        if screen == "turned on", let ms = num(w, "decided-ms") {
+            screen += String(format: ", %.1f s after the kext noticed the wake", Double(ms) / 1000)
         }
-        out.append(line("macOS at the wake", "type \(str(w, "macos-type-first") ?? "?"), reason \(str(w, "macos-reason-first") ?? "?")"))
+        out.append(line("screen", screen))
+        out.append(line("name for macOS", str(w, "name") ?? "?"))
         if let t = str(w, "macos-type-later") {
             out.append(line("macOS 5 s later", "type \(t), reason \(str(w, "macos-reason-later") ?? "?")"))
         }
-        if let c = str(w, "boot-code") {
-            out.append(line("latest boot code", c + (date(w, "boot-code-time").map { " (\($0))" } ?? "")))
-        }
+        out.append(line("EC code", str(w, "ec-code") ?? "?"))
+        out.append(line("XHC0 woke it", str(w, "usb-xhc0") ?? "?"))
+        out.append(line("XHC1 woke it", str(w, "usb-xhc1") ?? "?"))
+        out.append(line("on XHC1 at sleep", str(w, "xhc1-devices") ?? "?"))
+        out.append(line("lid", str(w, "lid") ?? "?"))
+        if let c = str(w, "boot-code") { out.append(line("boot code", c)) }
         if let ec = w["ec-log-new"] as? [[String: Any]] {
             if ec.isEmpty { out.append(line("EC log", "nothing new")) }
             for e in ec { out.append(line("EC log #\(num(e, "number") ?? 0)", entry(e))) }
@@ -1333,14 +1365,14 @@ enum HWLog {
 
     static func run() -> Never {
         let svc = service()
-        guard getProp(svc, "ec-log-status") != nil else {
-            print("This needs HuaweiSMC kext 0.6.0 or later (loaded: \(getProp(svc, "build") as? String ?? "?")).")
+        let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
+        guard getProp(svc, "ec-log-status") != nil, wakes.isEmpty || wakes[0]["cause"] != nil else {
+            print("This needs HuaweiSMC kext 0.7.0 or later (loaded: \(getProp(svc, "build") as? String ?? "?")).")
             exit(1)
         }
         var out = ecText(svc)
         out.append("")
-        out.append("Wakes since macOS started, newest first")
-        let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
+        out.append("Wakes since macOS started, newest first (macOS's own time)")
         if wakes.isEmpty { out.append("   none yet (or WakeRecord is off in the kext's Info.plist)") }
         for w in wakes { out += wakeText(w); out.append("") }
         print(out.joined(separator: "\n"))
@@ -1351,11 +1383,10 @@ enum HWLog {
     static func summary(_ svc: io_service_t) {
         guard let status = getProp(svc, "ec-log-status") as? String else { return }
         let log = getProp(svc, "ec-log") as? [[String: Any]] ?? []
-        print("EC log: \(status)" + (log.first.map { "; newest: \(entry($0))" } ?? ""))
+        print("EC log: \(status)" + (log.first.map { "; newest: \(entry($0)), \(rough($0))" } ?? ""))
         let wakes = getProp(svc, "wake-record") as? [[String: Any]] ?? []
         if let w = wakes.first {
-            print("last wake: \(date(w) ?? "?"), asleep \(duration(num(w, "asleep-s") ?? 0)), "
-                  + "macOS type \(str(w, "macos-type-later") ?? str(w, "macos-type-first") ?? "?") (details: hwsmc log)")
+            print("last wake: \(date(w) ?? "?"), \(str(w, "cause") ?? "?"), screen \(str(w, "screen") ?? "?") (details: hwsmc log)")
         }
     }
 }

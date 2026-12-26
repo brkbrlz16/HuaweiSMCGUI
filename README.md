@@ -107,7 +107,7 @@ Both also turn the custom charge limit off. The kext stays in your EFI.
 |---|---|
 | `hwsmc status` | everything the kext reports |
 | `hwsmc settings` | open the pane |
-| `hwsmc log` | shutdowns and wakes from the EC's own log, and the last 8 wakes in detail (kext 0.6.0 or later) |
+| `hwsmc log` | what woke the laptop the last 8 times, and the EC's own log of shutdowns and wakes (kext 0.7.0 or later) |
 | `hwsmc chargelimit off\|50..100` | custom charge limit |
 | `hwsmc chargefull [cancel]` | charge to 100% once |
 | `hwsmc perf on\|off\|status` | performance mode (on AC, 20% battery or more) |
