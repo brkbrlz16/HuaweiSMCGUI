@@ -27,7 +27,7 @@ import CoreAudio
 import CoreWLAN
 import UserNotifications
 
-let HELPER_VERSION = "1.1.11"
+let HELPER_VERSION = "1.1.12"
 
 // MARK: - Event codes (must match the kext)
 
@@ -1319,6 +1319,7 @@ enum HWLog {
 
     static func toldText(_ d: [String: Any]) -> String {
         guard let v = num(d, "macos-told") else { return "macOS hasn't asked yet" }
+        if let c = num(d, "macos-corrected") { return "first told \(v), corrected to \(c) (forced)" }
         return "macOS was told \(v)" + (v == 5 ? " (normal)" : v == 3 ? " (forced)" : "")
     }
 

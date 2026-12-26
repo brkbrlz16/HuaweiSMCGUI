@@ -43,7 +43,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import IOKit.kext
 
-let DAEMON_VERSION = "1.1.11"
+let DAEMON_VERSION = "1.1.12"
 let storePath = "/Library/Application Support/HuaweiSMC/cpu-tuning.json"
 let EV_PERF_OFF: UInt32 = 0x2A0
 let EV_PERF_ON: UInt32 = 0x2A1
